@@ -1,0 +1,22 @@
+{
+  "permissions": {
+    "allow": [
+      "Bash(harness task:*)",
+      "Bash(harness mem:*)",
+      "Bash(git status:*)",
+      "Bash(git diff:*)",
+      "Bash(git log:*)",
+      "Bash(git show:*)"
+    ],
+    "deny": [
+      "Bash(git push:*)",
+      "Bash(git reset --hard:*)",
+      "Bash(git clean:*)",
+      "Bash(git stash:*)",
+      "Bash(git checkout -- :*)",
+      "Bash(git restore:*)",
+      "Bash(git rebase:*)",
+      "Bash(sudo:*)"
+    ]
+  }
+}

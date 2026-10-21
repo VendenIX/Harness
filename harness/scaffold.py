@@ -1,0 +1,160 @@
+"""Project scaffolding: `harness init` creates what is missing from the templates, never
+overwriting; `harness upgrade` rewrites only the managed blocks of existing files.
+
+Template paths use `dot-` for a leading dot (`dot-claude/` -> `.claude/`) so packaging keeps
+them. Text between `<!-- harness:managed begin NAME -->` and `<!-- harness:managed end NAME -->`
+belongs to Harness; everything else belongs to the project.
+"""
+
+from __future__ import annotations
+
+import datetime as dt
+import difflib
+import os
+import re
+from dataclasses import dataclass, field
+from importlib import resources
+from pathlib import Path
+
+import yaml
+
+from harness import __version__
+
+BLOCK = re.compile(
+    r"(?P<begin><!-- harness:managed begin (?P<name>[a-z0-9-]+)[^>]*-->\n)"
+    r"(?P<body>.*?)"
+    r"(?P<end><!-- harness:managed end (?P=name) -->)", re.S)
+MERGE_LINES = {".gitignore"}      # files completed line by line instead of created whole
+
+PROFILES: dict[str, dict[str, str]] = {
+    "generic": {"commands": "# project commands: to be written"},
+    "python": {"commands": "ruff check .\nmypy src\npytest -q"},
+    "node": {"commands": "npm ci\nnpm run lint\nnpm test"},
+}
+
+
+@dataclass
+class Report:
+    created: list[str] = field(default_factory=list)
+    kept: list[str] = field(default_factory=list)
+    updated: list[str] = field(default_factory=list)
+    notes: list[str] = field(default_factory=list)
+    diffs: list[str] = field(default_factory=list)
+
+
+def _templates() -> Path:
+    return Path(str(resources.files("harness") / "templates" / "project"))
+
+
+def _target(rel: Path) -> Path:
+    return Path(*[("." + p[4:]) if p.startswith("dot-") else p for p in rel.parts])
+
+
+def render(text: str, values: dict[str, str]) -> str:
+    return re.sub(r"\{\{(\w+)\}\}", lambda m: values.get(m.group(1), m.group(0)), text)
+
+
+def template_files(values: dict[str, str]) -> dict[Path, str]:
+    """Rendered templates by path relative to the project root."""
+    base = _templates()
+    out: dict[Path, str] = {}
+    for path in sorted(base.rglob("*")):
+        if path.is_file():
+            out[_target(path.relative_to(base))] = render(path.read_text(encoding="utf-8"),
+                                                          values)
+    return out
+
+
+def _values(root: Path, name: str, profile: str, path_prepend: list[str]) -> dict[str, str]:
+    if profile not in PROFILES:
+        raise SystemExit(f"unknown profile {profile!r} (profiles: {', '.join(PROFILES)})")
+    return {"name": name, "date": dt.date.today().isoformat(), "version": __version__,
+            "profile": profile, "commands": PROFILES[profile]["commands"],
+            "path_prepend": yaml.safe_dump(path_prepend, default_flow_style=True).strip()}
+
+
+def init(root: Path, name: str | None = None, profile: str = "generic",
+         path_prepend: list[str] | None = None) -> Report:
+    root = root.resolve()
+    root.mkdir(parents=True, exist_ok=True)
+    values = _values(root, name or root.name, profile, path_prepend or [])
+    report = Report()
+    for rel, text in template_files(values).items():
+        dest = root / rel
+        if str(rel) in MERGE_LINES and dest.exists():
+            have = dest.read_text(encoding="utf-8").splitlines()
+            missing = [ln for ln in text.splitlines() if ln and ln not in have]
+            if missing:
+                sep = "" if not have or have[-1] == "" else "\n"
+                dest.write_text(dest.read_text(encoding="utf-8") + sep + "\n".join(missing)
+                                + "\n", encoding="utf-8")
+                report.updated.append(str(rel))
+            else:
+                report.kept.append(str(rel))
+            continue
+        if dest.exists() or dest.is_symlink():
+            report.kept.append(str(rel))
+            continue
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        dest.write_text(text, encoding="utf-8")
+        report.created.append(str(rel))
+    claude = root / "CLAUDE.md"
+    if not claude.exists() and not claude.is_symlink():
+        os.symlink("AGENTS.md", claude)
+        report.created.append("CLAUDE.md -> AGENTS.md")
+    elif not claude.is_symlink():
+        report.notes.append("CLAUDE.md exists as a file: merge it into AGENTS.md and replace it "
+                            "with a symlink (`ln -sf AGENTS.md CLAUDE.md`) when ready")
+    return report
+
+
+def _blocks(text: str) -> dict[str, str]:
+    return {m.group("name"): m.group("body") for m in BLOCK.finditer(text)}
+
+
+def upgrade(root: Path, apply: bool = False) -> Report:
+    """Rewrite managed blocks from the current templates; create missing template files.
+    Without `apply`, only report the diff."""
+    from harness import project as proj
+
+    p = proj.load(root)
+    cfg = p.config
+    values = _values(p.root, cfg.name, cfg.profile, cfg.path_prepend)
+    report = Report()
+    for rel, text in template_files(values).items():
+        dest = p.root / rel
+        wanted = _blocks(text)
+        if not dest.exists():
+            if str(rel) not in MERGE_LINES:
+                report.created.append(str(rel))
+                if apply:
+                    dest.parent.mkdir(parents=True, exist_ok=True)
+                    dest.write_text(text, encoding="utf-8")
+            continue
+        if not wanted:
+            continue
+        current = dest.read_text(encoding="utf-8")
+        have = _blocks(current)
+        new = current
+        for block, body in wanted.items():
+            if block not in have:
+                report.notes.append(f"{rel}: managed block {block!r} missing (removed by hand?): "
+                                    "not reinserted")
+                continue
+            if have[block] != body:
+                new = BLOCK.sub(lambda m, b=block, body=body: (  # type: ignore[misc]
+                    m.group("begin") + body + m.group("end")) if m.group("name") == b
+                    else m.group(0), new)
+        if new != current:
+            report.updated.append(str(rel))
+            report.diffs.append("".join(difflib.unified_diff(
+                current.splitlines(keepends=True), new.splitlines(keepends=True),
+                f"a/{rel}", f"b/{rel}")))
+            if apply:
+                dest.write_text(new, encoding="utf-8")
+    if apply and cfg.harness_version != __version__:
+        config = p.root / proj.CONFIG
+        config.write_text(re.sub(r"^harness_version: .*$", f"harness_version: {__version__}",
+                                 config.read_text(encoding="utf-8"), flags=re.M),
+                          encoding="utf-8")
+    return report

@@ -1,0 +1,527 @@
+# Harness: design
+
+Status: draft for owner review (2026-10-21). Nothing here is implemented yet.
+
+Harness is a personal orchestration layer around Claude Code. It turns the agentic setup
+proven in project-x (orchestrator + role subagents, task graph, verification gates, adversarial
+review, memory in the repo) into a reusable tool that:
+
+1. scaffolds that setup into any new project with one command;
+2. runs the orchestrator **autonomously inside time windows**, restarting it when it stops;
+3. shares the GPU and CPUs **across projects**, so parallel projects never fight;
+4. commits validated work on a branch, so the owner reviews and merges per task instead of
+   writing one large commit every one to two hours;
+5. keeps project memory as an **Obsidian vault** with a typed, tagged, linked structure whose
+   knowledge matures over time, and learns lessons about the harness itself (meta-learning).
+
+## 1. Principles
+
+- **Thin layer over Claude Code.** Claude Code already provides background sessions
+  (`claude --bg`, `claude agents --json`, `attach`, `logs`, `stop`, `--resume`), hooks,
+  subagents, skills and the `auto` permission mode. Harness adds scheduling, resources, git and
+  memory discipline; it does not reimplement a session runtime (no tmux scraping, no daemon
+  protocol, unlike openrig and openclaw).
+- **The repo is the memory.** Everything an agent needs to resume lives in the project
+  (task graph, memory notes, handoffs). A session is disposable; a fresh one per batch of tasks
+  is the default (project-x D-024/D-030: context cost grows with the square of turns).
+- **Mechanize what can be checked.** Rules that matter are enforced by scripts and hooks
+  (`verify`, memory lint, Stop hook, leases), not only written as prose. openrig's own docs admit
+  "nothing in this document is mechanized"; gstack enforces only a few rails with hooks.
+- **The owner keeps sovereignty.** Agents never push, never merge into `main`, never approve
+  their own human gates, never decide licences, priorities or visible defaults.
+- **Small.** Python, few dependencies (`pydantic`, `pyyaml`, `typer`), one CLI, plain files.
+  If a feature needs a database, it is probably too big.
+
+## 2. Ideas borrowed, by source
+
+| Idea | Source | Where it lands |
+| --- | --- | --- |
+| Orchestrator + role subagents, `graph.yaml`, `context <id>`, `verify`, review rounds, turn budgets, atomic workers | project-x | `harness task`, templates |
+| Background sessions resumed by a supervisor, honest restore outcome (`resumed / fresh`) | openrig | `harnessd` |
+| Evidence-gated wakeups instead of fixed cadence ("agents learn to answer the reminder") | openrig | supervisor tick |
+| Work items close only with a closure reason (handed off, blocked on, done with evidence) | openrig | task `closure` field |
+| Same filename at every level, `intent:` composed leaf to root | openrig | memory/task notes |
+| Knowledge maturity ladder (`stage:`) and the warrant rule | openrig | memory schema |
+| Heartbeat with active hours, flood guard, "reconcile prior work" on resume | openclaw | windows, resume prompt |
+| Facts to memory, codebase rules to `AGENTS.md`, procedures to skills | openclaw | memory routing rule |
+| The agent cannot declare itself done: Stop hook pushes back while the goal is open; a fresh-context judge decides completion | qm | Stop hook, `judge` role |
+| "Wall of shame": past mistakes become named review lenses | qm | pitfalls feed reviewer |
+| Provenance markers on handoff items, "verify first" on restore | gstack | handoff format |
+| Decision classes: mechanical / taste / user challenge; unattended runs queue approvals and never self-approve | gstack | `pending/` gates |
+| Gate integrity: every weakened test or skipped check listed for the owner | gstack | review digest |
+| Test results bound to a tree hash (stale as soon as code changes) | gstack, project-x `fresh` | `verify` |
+| Prompt is a pointer, evidence is files | harness2 | `context <id>`, retro |
+| One lesson per run at most, with cue / lesson / evidence / confidence, `NO_ENTRY` allowed | harness2 | retro |
+| Completion markers fingerprinted by configuration for crash-safe resume | harness2 | supervisor state |
+
+## 3. Architecture
+
+```
+            ~/.harness/                      (machine-wide, outside any repo)
+            ├── projects.yaml                registry: windows, priority, resources
+            ├── leases/                      GPU / CPU leases (flock)
+            ├── run/<project>/               supervisor state, wind-down flags, logs
+            └── vault/  ──► Obsidian         global vault (symlinks to project memories)
+
+  harnessd (systemd --user)                  harness CLI
+  ──────────────────────────                 ─────────────────────────────────────
+  tick every minute:                         harness init        scaffold a project
+   window open? ready tasks?                 harness task …      graph: check/ready/context/verify/close
+   lease available? session alive?           harness mem …       new/lint/digest/index
+   ─► bwrap … claude -p "/objective --auto"  harness lease …     run a command under a lease
+   ─► resume / fresh / wind down             harness status      all projects at a glance
+   ─► retro at window end                    harness review      per-task digest, merge or reject
+                                             harness up/down     start/stop a window by hand
+
+  project repo
+  ├── AGENTS.md, CLAUDE.md -> AGENTS.md
+  ├── .claude/agents/*.md, .claude/skills/objective/, .claude/settings.json (hooks)
+  ├── .harness/project.yaml                  project-level config (validation, roles, paths)
+  └── docs/
+      ├── tasks/graph.yaml
+      ├── memory/        ◄── vault folder: state.md + one note per decision/pitfall/experiment/lesson
+      └── reviews/
+```
+
+## 4. Scaffolding: `harness init`
+
+`harness init [path] [--profile python|python-ml|node] [--name N]` creates what is missing and
+never overwrites a file. Generated files carry managed blocks:
+
+```markdown
+<!-- harness:managed begin agents-core v3 -->
+...content owned by Harness templates...
+<!-- harness:managed end agents-core -->
+```
+
+Everything outside managed blocks belongs to the project. `harness upgrade` rewrites only
+managed blocks, shows the diff, and never touches project-owned text. This is how lessons
+graduated into the templates (section 10) reach existing projects.
+
+Created by `init`:
+
+| File | Content |
+| --- | --- |
+| `AGENTS.md` | common rules (managed core: git, verification, budgets, compute, language) + project section to fill |
+| `CLAUDE.md` | symlink to `AGENTS.md` |
+| `.claude/agents/` | `implementer`, `reviewer`, `researcher`, `experimenter`, `worker`, `doc-reviewer`, `judge` |
+| `.claude/skills/objective/SKILL.md` | orchestrator protocol, interactive and `--auto` modes |
+| `.claude/settings.json` | hooks (section 7), permission allowlist from the profile |
+| `.harness/project.yaml` | interpreter, lint/type/test commands, heavy-compute commands, protected paths |
+| `docs/tasks/graph.yaml` | empty objectives and tasks |
+| `docs/memory/` | `state.md`, `README.md`, `ontology.md`, folders `decisions/ pitfalls/ experiments/ lessons/` |
+| `docs/agents/orchestration.md` | the protocol, generic part managed |
+
+`init` also registers the project in `~/.harness/projects.yaml` (no window by default) and links
+its memory into the global vault.
+
+## 5. Task graph
+
+The project-x schema (`tools/tasks.py`) becomes `harness task`, generalized and translated:
+
+- statuses `todo | in_progress | review | done | failed | blocked | dropped`;
+- roles from `.harness/project.yaml` instead of a hard-coded list;
+- `files` (written paths, the parallelism guarantee), `depends_on`, `success`, `failure`,
+  `validate` (commands), `context` (memory ids and doc sections), `review_required`,
+  `max_attempts`, `attempts`, `reviews`, `gates`, `handoff`;
+- new: `resources` (`gpu: 1`, `cpus: 8`) so the supervisor knows what a task needs;
+- new: `closure` on `done | dropped | blocked`: `evidence` (gate or review id), `blocked_on`
+  (`owner:<question>` or `external:<thing>`), or `handed_off_to` (task id). `check` rejects a
+  closed task without one (openrig's rule: work ends by passing the ball);
+- new: `gate` on a task needing the owner: `class: taste | challenge | consent`, see section 8.
+
+Commands: `check`, `status`, `ready`, `layers`, `context <id>`, `verify <id>`, `fresh <id>`,
+`close <id>`. `verify` binds its result to a hash of the commands and of the working tree; a
+gate on stale code does not count.
+
+## 6. Autonomous windows: `harnessd`
+
+### Registry
+
+```yaml
+# ~/.harness/projects.yaml
+defaults:
+  free_cpus: 4                 # always left to the owner
+  max_sessions: 2              # orchestrators running at once, all projects
+projects:
+  project-x:
+    path: ~/Documents/P_R_O_J_E_C_T_S/project-x
+    priority: 1
+    windows:
+      - days: mon-fri
+        from: "20:00"
+        to: "07:00"
+      - days: sat
+        from: "09:00"
+        to: "18:00"
+    objective: pedassay-feedback     # optional: which objective to work on
+    limits:
+      tasks_per_window: 6           # project-x rule: pause regularly for owner review
+      resumes_per_window: 3
+      turns_per_session: 200
+  project-y:
+    path: ~/Documents/P_R_O_J_E_C_T_S/project-y
+    priority: 2
+    windows: [{days: daily, from: "01:00", to: "06:00"}]
+```
+
+### Tick (every minute)
+
+For each project, in priority order:
+
+1. **Window closed** and a session is running: write `run/<p>/wind-down`; a hook tells the
+   session to finish the current task, write its handoff and stop (section 7). After a grace
+   period (15 min), `claude stop`.
+2. **Window open, no session**: start one only if there is evidence of work
+   (`harness task ready` is not empty for the configured objective and not everything that is
+   ready waits on the owner) and the global session cap allows it. Command, inside the project
+   sandbox (section 13):
+   `claude -p --output-format stream-json --permission-mode auto "/objective --auto <objective>"`
+   from the project checkout, on the day branch (section 9). The transcript stays a normal
+   Claude Code session: the owner can open it later with `claude --resume`. (`claude --bg` is
+   not used for autonomous runs because its sessions are hosted outside the sandbox; to verify
+   in M4.)
+   The supervisor only works on the objective the owner wrote in the registry; it never picks,
+   creates or reorders objectives (section 8).
+3. **Session stopped**: read why (`claude agents --json`, last transcript lines, graph state).
+   - objective reached, task budget reached, or every ready task blocked on the owner: stay
+     stopped until the next window or until the owner answers;
+   - usage limit hit: back off until the reset time;
+   - otherwise (crash, unexpected stop): start a **fresh** session with the reconcile prompt
+     ("read state.md and the graph; check `git status` and `in_progress` tasks against what was
+     really produced; then continue"). Resume with `--resume` only if the last task is
+     mid-flight and the session is short. Count against `resumes_per_window`; a crash loop
+     (3 stops within 10 minutes) parks the project and records it in `status`.
+4. **Batch done** (orchestrator closed a batch and stopped): start a fresh session for the next
+   batch rather than continuing a long one.
+
+The supervisor writes one log note per window into the vault (`harness/runs/<date>-<p>.md`):
+sessions started, outcomes, tasks closed, commits, cost.
+
+### Why not cron nudges or `/loop`
+
+A fixed-cadence prompt in a living session grows its context forever and teaches the agent to
+answer the reminder. The supervisor only acts on evidence (ready tasks, a stopped session, a
+closing window) and always prefers a fresh session.
+
+## 7. Hooks installed in each project
+
+| Hook | Behaviour |
+| --- | --- |
+| `SessionStart` | inject a short digest: window end time, leases held, pending owner answers, last handoff of the active objective |
+| `Stop` | in `--auto` mode, if the objective is open, ready tasks remain, the window is open and the task budget is not spent: block the stop with the reason "continue with the next ready task" (at most 3 consecutive blocks, then allow). Completion of an objective is accepted only after the `judge` role (fresh context) confirms its `success` criteria |
+| `PostToolUse` | if `wind-down` exists: add context "window closing: finish or hand off the current task, then stop" |
+| `PreCompact` | write a restore packet (active task, handoff with provenance markers) to `.harness/restore.md` |
+| `PreToolUse` (Bash) | deny `git push`, `git merge` into `main`, `git reset --hard`, `git checkout -- …`, `git stash`, `rm -rf` outside `out/`; heavy-compute commands from `project.yaml` that do not go through `harness lease` get a denial that says how to rerun them |
+
+## 8. Owner gates
+
+Every task closure is classified (openrig closeouts, gstack decision classes):
+
+| Class | Who decides | Effect in `--auto` |
+| --- | --- | --- |
+| mechanical | agent | done silently, visible in the commit |
+| taste | agent, then shown | decided with the recommended option, listed in the review digest |
+| challenge | owner | the agent writes `pending/<id>.md` (context, options, recommendation), marks the task `blocked: owner:<id>` and moves on to independent tasks |
+| consent | owner | licence, priority, visible default, large compute spend, data: same as challenge |
+
+The owner answers with `harness answer <id> <option> [note]` or by editing the pending file; the
+answer becomes a decision note (`D-NNN`, `source: owner`) and unblocks the task.
+
+What stays with the owner, always: choosing, creating, reordering or closing an **objective**;
+access to a path outside the project; licences; priorities; visible defaults; large compute.
+Within the objective the owner configured, the orchestrator plans tasks, retries and replans
+once per task (project-x protocol); a new task that falls outside the objective's goal is a
+`challenge`, not something it adds by itself.
+
+## 9. Git: branch per window, commit per task
+
+- At window start the supervisor checks out `harness/<project>/<YYYY-MM-DD>` from `main`
+  (or continues today's branch: one branch per day, even with several windows that day). The working tree must be clean; otherwise the window does not
+  start and `status` says why.
+- When a task reaches `done` (gate passed on the current tree, review accepted if required),
+  the orchestrator commits exactly the task's `files` plus `graph.yaml` and memory notes:
+  `"<task-id>: <title>"`, body with the gate id, review verdict and memory ids. One task, one
+  commit, so `git bisect` and per-task revert work.
+- Never `push`, never merge into `main`.
+- `harness review [project]` builds the digest of a window branch: per commit, the task goal,
+  diffstat, gate result, review verdict, taste decisions, **gate edits** (tests weakened,
+  skipped or deleted, tolerances loosened: listed by name, gstack's gate integrity), and pending
+  owner gates. The owner then merges the branch, cherry-picks tasks, or drops commits.
+
+Checkout mode (`checkout:` in the registry): `in-place` (default; the owner must not edit the
+checkout during a window, the supervisor holds a lock) or `worktree`
+(`~/.harness/worktrees/<p>`, untracked heavy paths such as `data/` symlinked from the main
+checkout). project-x avoided worktrees because moving uncommitted changes back was costly; with
+commits per task that cost is gone.
+
+## 10. Memory and the Obsidian vault
+
+### One note per item
+
+Decisions and pitfalls stay the two core types (the most useful ones in project-x), next to
+experiments and lessons. Each item is its own note with a unique id, so `[[D-012]]` links,
+tags and the Obsidian graph work (openrig's addressable-markdown idea, with wikilinks).
+Existing projects (project-x, project-y) are not touched; their migration, if any, is M6
+and the owner's decision.
+
+What deserves a note (keep it short, not a bible):
+
+- **decision**: medium or larger choices a future agent could undo by mistake without knowing
+  them (an approach chosen over another, an owner rule, a contract). Not: naming, small
+  refactors, anything the code or `git log` already makes obvious;
+- **pitfall**: a bug whose cause was not obvious, or a trap that can come back: symptom, cause,
+  fix, module tag;
+- **experiment**: hypothesis, setup, numbers, conclusion, negative results included;
+- **lesson**: written by the retro only (section 11).
+
+Layout:
+
+```
+docs/memory/
+├── state.md                  always read first, at most 80 lines
+├── README.md                 routing rule and schema (managed)
+├── ontology.md               allowed tag namespaces and their meaning
+├── decisions/D-031-english-switch.md
+├── pitfalls/P-025-free-cores.md
+├── experiments/EXP-004-ink-texture-model.md
+├── lessons/L-003-fresh-agent-for-fixes.md
+└── handoffs/<task-id>.md
+```
+
+### Frontmatter
+
+```yaml
+---
+id: D-031
+type: decision            # decision | pitfall | experiment | lesson | handoff
+title: Progressive switch to English
+date: 2026-10-14
+stage: established        # wip | provisional | established | canonical | superseded | retired
+source: owner             # owner | observed | experiment | inferred | cross-project
+confidence: high          # low | medium | high
+tags: [area/docs, topic/language]
+warrant: "Owner request 2026-10-14; external readers of the dataset are English-speaking."
+supersedes: []
+superseded_by:
+applies_when: "writing or touching any file"
+---
+Body: context, decision, consequences. Links: [[P-025-free-cores]], [[EXP-004-ink-texture-model]].
+```
+
+Rules, all checked by `harness mem lint`:
+
+- `id` unique and never reused; the filename starts with it.
+- `stage: superseded` requires `superseded_by`; `established` and above require a `warrant`
+  (openrig: "canon without warrants is cargo cult with good formatting").
+- Every tag belongs to a namespace declared in `ontology.md` (`area/`, `topic/`, `module/`,
+  `tool/`, `risk/`). An unknown tag is a warning with the closest existing tag; adding a
+  namespace is a decision of its own. The ontology grows deliberately, not by drift.
+- Links `[[...]]` must resolve. Pitfalls name the module they bite (`module/` tag) so
+  `context <id>` can pick them for a task touching that module.
+- Volatile values are not stored: write the command that derives them (openrig volatility test).
+
+### Agents read digests, not the vault
+
+`harness mem digest --tags module/render --stage provisional+` prints the one-line
+`title` + `applies_when` + id of matching notes; `context <id>` includes the digest of the task's
+tags and the full text only of the ids the task lists. An agent never browses the vault.
+
+### Handoffs with provenance
+
+Each remaining item in a handoff ends with how it is known (gstack):
+`(ran: <command>)`, `(read: <path>)`, `(checked: <state>)`, `(assumed)`. On resume, `assumed`
+items are verified read-only before anything is built on them.
+
+### Global vault
+
+```
+~/.harness/vault/             open this folder in Obsidian
+├── projects/project-x -> <project-x>/docs/memory
+├── projects/project-y -> …
+├── meta/lessons/             lessons about the harness itself (section 11)
+├── meta/ontology.md          tag namespaces shared by all projects
+└── harness/                  generated: status.md, runs/<date>-<project>.md
+```
+
+The graph view then shows each project's knowledge and the meta layer connecting them; the
+`stage` property can drive colour groups so maturing knowledge is visible.
+
+## 11. Meta-learning: the retro
+
+At the end of each window (or every N tasks) the supervisor runs a short fresh session with the
+`retro` role. Evidence is files, the prompt is a pointer (harness2): the window log, attempts and
+reviews of the tasks closed, gate failures, and the cost table (`harness cost`, from project-x's
+`agent_cost.py`).
+
+Output, at most one of each, `NO_ENTRY` allowed:
+
+- **one project lesson** → `docs/memory/lessons/L-NNN.md`, `stage: wip`, with
+  cue (when it applies), lesson, evidence (task ids, numbers), confidence;
+- **one harness lesson** (about prompts, roles, budgets, hooks; true outside this project) →
+  `vault/meta/lessons/`, `stage: wip`.
+
+Maturation:
+
+- a lesson confirmed by later evidence moves up a stage (the retro cites the new evidence);
+  contradicted, it goes to `superseded` or `retired` loudly;
+- a harness lesson that reaches `established` in at least two projects is proposed for
+  **graduation**: a patch to `templates/` that the owner accepts or rejects in `harness review`;
+  `harness upgrade` then carries it into every project's managed blocks.
+
+This is the loop that improves the harness from project to project, with the owner as the
+only gate into the templates.
+
+## 12. Resources: GPU permission, CPU quota, leases
+
+Three layers, from coarse to fine.
+
+**1. Per-project permission and quota (registry, written by the owner).**
+
+```yaml
+defaults:
+  free_cpus: 4          # never granted to any agent, whatever the projects running
+projects:
+  project-x:       {gpu: false, cpus: 12}
+  project-y: {gpu: true,  cpus: 12, gpu_mem_gb: 24}
+```
+
+- `gpu: false`: the GPU device files are not even mounted in the project's sandbox
+  (section 13), so a GPU job is impossible, not just discouraged.
+- `cpus`: hard cap for the whole session and everything it starts (cgroup quota via
+  `systemd-run --user --scope -p CPUQuota=…`; to verify in M2), on top of the leases below.
+
+**2. Global pool.** Usable cores = `nproc - free_cpus` (32 - 4 = 28 here). The sum of granted
+CPU leases over all projects never exceeds it, so at least 4 cores always stay free for the
+owner, even with several projects running.
+
+**3. Leases for heavy commands.** `harness lease [--gpu] [--cpus N] [--wait|--no-wait] -- <cmd>`
+replaces `tools/limited`:
+
+- leases are files under `~/.harness/leases/` held with `flock` for the command's lifetime
+  (released automatically when the process dies, even on a crash);
+- CPU: the granted cores are pinned with `taskset` and thread variables (`OMP_NUM_THREADS`…)
+  capped; a request above the project quota or the free pool waits or is refused;
+- GPU: exclusive by default (one job on the card at a time); `gpu_mem_gb` allows sharing when
+  jobs are known to be small. Before granting, the real usage from `nvidia-smi` is checked, so a
+  job started outside Harness (by the owner, or by agents of a project not yet managed by
+  Harness) counts as occupying the card;
+- `harness status` lists who holds what, in every project.
+
+Example: project-x (`gpu: false`) and project-y (`gpu: true`) run in the same window.
+project-y's training takes the GPU lease and 8 cores; project-x's generation takes 12 cores;
+a second project-y GPU job waits for the first to end. In `--auto` mode an agent that cannot
+get a lease does another ready task without heavy compute instead of waiting (project-x: one heavy
+compute at a time).
+
+Long jobs (trainings) run detached under a lease; a watcher reads their metrics and wakes the
+orchestrator only on divergence, stagnation, crash or end (project-x P-029).
+
+## 13. Safety: sandbox, grants, installs
+
+Many projects under `~/Documents/P_R_O_J_E_C_T_S/` are private, so an autonomous session must
+not see them. Permission rules inside Claude Code are not enough (a Bash command can read any
+file the user can), so the wall is at the OS level.
+
+**Sandbox.** The supervisor starts every autonomous session inside `bwrap` (bubblewrap, already
+installed and working on this machine): a private mount namespace where `$HOME` is empty
+except for what is bound in:
+
+| Path | Access |
+| --- | --- |
+| the project checkout | read-write |
+| Claude Code's own state (`~/.claude`, `~/.claude.json`), Harness CLI | as needed to run (exact list in M4) |
+| `~/miniconda3` (base and other envs) | read-only |
+| the project's own conda envs (`<project>/.harness/envs/` or `~/miniconda3/envs/<project>-*`) | read-write |
+| package caches (`~/.cache/pip`, conda `pkgs/`) | read-write |
+| paths granted to the project (below) | as granted |
+| `/usr`, `/etc` | read-only |
+| everything else under `/home` (other projects, `~/Documents`, `~/.ssh`, `~/.local`) | **not visible** |
+
+Network stays on (the API, pip and conda need it). Inside the sandbox there is no `sudo`
+(user namespace), and `~/.local` is not visible, so `pip install --user`, the conda base env
+and system packages cannot be modified: installing packages is possible only in the project's
+own envs.
+
+**Grants, written by the owner.** Extra paths are listed in `~/.harness/grants.yaml`, a file
+outside every sandbox (agents can neither read nor edit it):
+
+```yaml
+project-x:
+  - path: ~/Documents/datasets/project-y-data
+    access: read
+    granted: 2026-10-21
+    note: "public CC BY scans for H7 calibration"
+```
+
+`harness grant <project> <path> --read|--write --note "…"` writes an entry; there is no command
+an agent can call to grant itself access. An agent that needs a path writes a `consent` request
+(section 8) with the path and the reason, and works on something else.
+
+**Inside the sandbox**, as a second layer:
+
+- `--permission-mode auto` with the project allowlist; never `bypassPermissions` (harness2 and
+  qm do; harness2 documents a rollout that fetched its own grading rubric);
+- the PreToolUse guard (section 7) for git and destructive commands, failing closed when it
+  cannot parse its input;
+- text read from files, web pages or other agents is data, not instructions (harness2's
+  "evidence is data" boundary), stated in every role prompt;
+- each window has a turn budget per session and a task budget; usage-limit stops back off
+  instead of retrying.
+
+Interactive sessions the owner starts by hand are not sandboxed (the owner watches them);
+`harness shell <project>` opens the same sandbox for a manual check.
+
+## 14. Repository layout
+
+```
+Harness/
+├── harness/                  Python package
+│   ├── cli.py                typer entry point: harness …
+│   ├── registry.py           ~/.harness/projects.yaml, windows
+│   ├── tasks/                graph schema, check, ready, context, verify
+│   ├── memory/               note schema, lint, digest, vault links
+│   ├── leases.py
+│   ├── supervisor/           harnessd tick, session control, retro launch
+│   ├── hooks/                scripts called by Claude Code hooks
+│   ├── review.py             window digest, gate-edit detection
+│   └── scaffold.py           init, upgrade, managed blocks
+├── templates/                project skeleton (AGENTS.md, agents, skills, memory, profiles)
+├── systemd/                  harnessd.service, harnessd.timer
+├── docs/design.md
+└── tests/
+```
+
+Installed with `uv tool install -e .`; `harness install-daemon` writes the systemd user units.
+
+## 15. Milestones
+
+| # | Content | Done when |
+| --- | --- | --- |
+| M1 | `harness task` (port of `tasks.py`, English, new fields), `harness mem` (schema, lint, digest), templates, `harness init` | `init` on an empty repo gives a project where `/objective` runs one task end to end, interactively |
+| M2 | `harness lease`, `harness status`, `harness grant`, `harness shell` (sandbox) | two projects running heavy commands never overlap on the GPU; 4 cores stay free; inside the sandbox other projects and ungranted paths are invisible and the conda base env is read-only |
+| M3 | hooks, git branch + commit per task, `harness review` | an interactive objective produces one commit per task on a branch and a readable digest |
+| M4 | `harnessd`, registry, windows, resume, wind-down | a night window runs a few tasks unattended, survives a killed session, stops cleanly at the end |
+| M5 | global vault, retro, lessons, `harness upgrade` | a lesson goes from `wip` to a template patch the owner can accept |
+| M6 | optional: migrate project-x to Harness (owner's decision) | project-x runs from Harness templates without losing its rules |
+
+## 16. Owner decisions (2026-10-21)
+
+1. Agents work in the project's own checkout, where the owner cloned it (mostly under
+   `~/Documents/P_R_O_J_E_C_T_S/`), inside a sandbox that hides everything else (section 13).
+2. Memory: decisions (medium-size only) and pitfalls kept as core types, one note per item with
+   unique ids, tags and links. project-x and project-y are not migrated now.
+3. One branch per day.
+4. The supervisor never decides an objective or any important question: it asks the owner.
+5. Filesystem access beyond the project only through a grant written by the owner; package
+   installs only in the project's own envs.
+6. Per-project GPU permission and CPU quota; at least 4 cores always free.
+7. While Harness is built, project-x and project-y have live agents: Harness development
+   never writes, runs or uses git there.
+
+## 17. Open points to verify while building
+
+- M2: `systemd-run --user --scope -p CPUQuota=` works for a user session on this machine.
+- M4: exact list of Claude Code state paths the sandbox needs; whether a session started by
+  `claude -p` inside `bwrap` can be resumed outside it.
+- Where the owner's datasets live (the path to grant), asked when the first grant is needed.

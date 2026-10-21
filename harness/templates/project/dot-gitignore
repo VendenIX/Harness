@@ -1,0 +1,4 @@
+# Harness: gate logs and worker outputs stay local
+.harness/gates/
+.harness/work/
+docs/tasks/graph.yaml.lock

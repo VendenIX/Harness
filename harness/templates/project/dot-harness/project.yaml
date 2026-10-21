@@ -1,0 +1,12 @@
+# Harness configuration of this project (docs/design.md in the Harness repository).
+name: {{name}}
+harness_version: {{version}}
+profile: {{profile}}
+# Directories put first on PATH for validation commands (e.g. a conda env's bin/).
+path_prepend: {{path_prepend}}
+max_parallel: 2
+git:
+  commit: per-task          # owner: agents never commit; per-task: `harness task close` commits
+  protected: [main, master]
+compute:
+  free_cpus: 4              # never used by validation gates
