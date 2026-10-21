@@ -1,4 +1,7 @@
-# Harness: gate logs and worker outputs stay local
+# Harness: gate logs, worker outputs and run transcripts stay local
 .harness/gates/
 .harness/work/
+.harness/runs/
 docs/tasks/graph.yaml.lock
+# Obsidian: per-machine vault settings
+.obsidian/

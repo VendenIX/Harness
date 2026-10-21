@@ -19,6 +19,17 @@ def commands_sha(commands: list[str]) -> str:
     return hashlib.sha256("\n".join(commands).encode()).hexdigest()[:12]
 
 
+def review_passed(t: Task, graph: Graph) -> bool:
+    """Accepted, or a last `changes` round without blocking defects whose remaining items were
+    handed to a follow-up task (docs/agents/orchestration.md, step 7)."""
+    if not t.reviews:
+        return False
+    last = t.reviews[-1]
+    return last.verdict == "accept" or (
+        last.verdict == "changes" and bool(last.followup)
+        and any(u.id == last.followup for u in graph.tasks))
+
+
 def failures(t: Task) -> int:
     """Failures since the last replan (a replan resets the count)."""
     n = 0
@@ -95,6 +106,8 @@ def check(graph: Graph, project: Project) -> list[str]:
                    if not ref_exists(project, r)]
         errors += [f"{where} tag namespace {tag.split('/')[0]}/ not declared in ontology.md"
                    for tag in t.tags if tag.split("/")[0] not in declared]
+        errors += [f"{where} review follow-up {r.followup!r} is not a task" for r in t.reviews
+                   if r.followup and r.followup not in known]
         errors += [f"{where} review report missing or outside docs/reviews/: {r.file!r}"
                    for r in t.reviews
                    if not (r.file.startswith("docs/reviews/")
@@ -142,8 +155,9 @@ def check(graph: Graph, project: Project) -> list[str]:
                     errors.append(f"{where} done without a passed gate (harness task verify)")
                 elif last.commands != commands_sha(t.validation):
                     errors.append(f"{where} stale gate: the commands changed since")
-            if t.review_required and not (t.reviews and t.reviews[-1].verdict == "accept"):
-                errors.append(f"{where} done without an accepted review")
+            if t.review_required and not review_passed(t, graph):
+                errors.append(f"{where} done without an accepted review (or a follow-up task "
+                              "for the last round's remaining items)")
         if t.status == "failed" and not t.attempts:
             errors.append(f"{where} failed without a recorded attempt")
     if cycle := _cycle(graph):

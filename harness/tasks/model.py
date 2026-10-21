@@ -35,6 +35,8 @@ class Attempt(_Model):
 class Review(_Model):
     file: str                                   # report under docs/reviews/
     verdict: Literal["accept", "changes", "reject"]
+    # last round `changes` without blocking defects: the remaining items go to this task
+    followup: str = ""
 
 
 class Gate(_Model):

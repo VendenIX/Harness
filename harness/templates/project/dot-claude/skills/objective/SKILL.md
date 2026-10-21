@@ -9,20 +9,27 @@ $ARGUMENTS
 
 (No argument: resume the highest-priority active objective of `docs/tasks/graph.yaml`.)
 
+If the arguments start with `--auto`, this is an **unattended** session started by
+`harness run`: apply the "Unattended runs" rules of `docs/agents/orchestration.md` (no questions,
+only the given objective, one batch then stop, mind the window end).
+
 1. Read `docs/agents/orchestration.md` (protocol, limits, stop conditions) and apply it to the
    letter; then `docs/memory/state.md`.
 2. `harness task check`, then `harness task status`. Check the branch: work happens on a work
    branch (`git switch -c harness/<project>/<YYYY-MM-DD>` if you are on a protected branch).
-3. New objective: show the owner the breakdown (tasks, dependencies, criteria, validation) in a
-   few lines **before** writing it to the graph, unless the owner said to go on without asking.
+3. New objective (interactive only): show the owner the breakdown (tasks, dependencies,
+   criteria, validation) in a few lines **before** writing it to the graph, unless the owner
+   said to go on without asking.
    Objectives themselves are the owner's: never create, reorder or close one on your own.
-4. Loop: `harness task ready` -> `harness task context <id>` -> subagent of the task's role ->
-   `harness task verify <id>` -> `reviewer` if `review_required` -> memory notes ->
+4. Loop: `harness task ready` -> `harness task start <id>` -> subagent of the task's role with
+   the output of `harness task context <id>` -> `harness task verify <id>` -> `reviewer` if
+   `review_required` (`harness task review …`) -> memory notes ->
    `harness task close <id> done --results … --handoff …` (commits the task) -> next task, new
-   attempt, replan or stop.
+   attempt, replan or stop. Never edit statuses, reviews or gates by hand; never ask the owner
+   to commit.
 5. Tell the owner, in one line per step, which task moves, which agent and why.
-6. Mandatory stop when the objective is reached (confirmed by the `judge`), blocked, or a
-   decision belongs to the owner: summary (tasks and commits, numbers, reviews, gates, taste
+6. Mandatory stop when the objective is reached (confirmed by the `judge`), when nothing can
+   move, or (interactive) when a decision belongs to the owner; with `--auto`, after one batch: summary (tasks and commits, numbers, reviews, gates, taste
    decisions, gate edits, open owner questions), then the `/objective …` command to paste into a
    fresh session. Never `git push`, never merge into a protected branch.
 <!-- harness:managed end skill -->

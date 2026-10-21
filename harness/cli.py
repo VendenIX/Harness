@@ -8,7 +8,7 @@ from typing import Annotated
 import typer
 
 from harness import project as proj
-from harness import registry, scaffold
+from harness import registry, runner, scaffold
 from harness.memory import notes as mem
 from harness.tasks import graph as g
 from harness.tasks import ops
@@ -155,16 +155,99 @@ def task_close(
     blocked_on: Annotated[str, typer.Option(help="owner:<question id> | external:<thing>")] = "",
     handed_off_to: Annotated[str, typer.Option(help="task carrying the work on")] = "",
     reason: Annotated[str, typer.Option()] = "",
+    question: Annotated[str, typer.Option(help="the owner's question (blocked on owner)")] = "",
+    kind: Annotated[str, typer.Option(help="taste | challenge | consent")] = "challenge",
     agent: Annotated[str, typer.Option()] = "orchestrator",
-    commit: Annotated[bool, typer.Option(help="commit a done task (per-task policy)")] = True,
+    commit: Annotated[bool, typer.Option(help="commit the task (per-task policy)")] = True,
 ) -> None:
-    """Close a task with its closure; a done task is committed alone."""
+    """Close a task with its closure; it is committed alone (blocked work as [blocked])."""
     if status not in ("done", "dropped", "blocked"):
         raise typer.BadParameter("status is done, dropped or blocked")
     p = proj.load()
     typer.echo(ops.close(p, task_id, status, results=results, handoff=handoff,
                          evidence=evidence, blocked_on=blocked_on, handed_off_to=handed_off_to,
-                         reason=reason, agent=agent, commit=commit))
+                         reason=reason, question=question, kind=kind, agent=agent,
+                         commit=commit))
+
+
+@task_app.command("start")
+def task_start(task_id: str) -> None:
+    """Mark a ready task in progress before delegating it."""
+    typer.echo(ops.start(proj.load(), task_id))
+
+
+@task_app.command("review")
+def task_review(
+    task_id: str,
+    file: Annotated[str, typer.Argument(help="docs/reviews/<id>-<n>.md, written first")],
+    verdict: Annotated[str, typer.Argument(help="accept | changes | reject")],
+    followup: Annotated[str, typer.Option(
+        help="last round, changes without blocking defects: task holding the rest")] = "",
+) -> None:
+    """Record a review round."""
+    if verdict not in ("accept", "changes", "reject"):
+        raise typer.BadParameter("verdict is accept, changes or reject")
+    typer.echo(ops.record_review(proj.load(), task_id, file, verdict, followup))
+
+
+@task_app.command("attempt")
+def task_attempt(
+    task_id: str,
+    outcome: Annotated[str, typer.Argument(help="failure | replan | abandoned")],
+    summary: str,
+    agent: Annotated[str, typer.Option()] = "orchestrator",
+) -> None:
+    """Record a failed attempt (task -> failed) or a replan (task -> todo)."""
+    typer.echo(ops.record_attempt(proj.load(), task_id, outcome, summary, agent))
+
+
+@task_app.command("answer")
+def task_answer(task_id: str, text: str) -> None:
+    """Owner: answer a task's question; the task goes back to todo."""
+    typer.echo(ops.answer(proj.load(), task_id, text))
+
+
+# --- run --------------------------------------------------------------------------------------
+
+@app.command("run")
+def run_cmd(
+    objective: Annotated[str | None, typer.Option(help="default: first active objective")] = None,
+    until: Annotated[str | None, typer.Option(help="HH:MM, end of the window")] = None,
+    max_sessions: Annotated[int, typer.Option(help="fresh sessions at most")] = 8,
+    permission_mode: Annotated[str, typer.Option(
+        help=", ".join(runner.PERMISSION_MODES))] = "auto",
+    model: Annotated[str | None, typer.Option()] = None,
+    session_timeout: Annotated[int, typer.Option(help="minutes per session")] = 120,
+    detach: Annotated[bool, typer.Option(help="run in the background")] = False,
+) -> None:
+    """Work on one objective unattended, in fresh Claude Code sessions."""
+    if permission_mode not in runner.PERMISSION_MODES:
+        raise typer.BadParameter(f"one of {', '.join(runner.PERMISSION_MODES)}")
+    p = proj.load()
+    chosen = runner.pick_objective(g.load_graph(p), objective)
+    runner.parse_until(until)                       # fail early on a bad time
+    if detach:
+        argv = ["run", "--objective", chosen, "--max-sessions", str(max_sessions),
+                "--permission-mode", permission_mode, "--session-timeout", str(session_timeout)]
+        argv += ["--until", until] if until else []
+        argv += ["--model", model] if model else []
+        pid = runner.detach(p, argv)
+        typer.echo(f"run started in the background (pid {pid}); follow it: "
+                   "tail -f .harness/runs/log.md ; stop it: harness stop")
+        return
+    cfg = runner.RunConfig(chosen, runner.parse_until(until), max_sessions, permission_mode,
+                           model, session_timeout * 60)
+    try:
+        code = runner.run(p, cfg)
+    finally:
+        runner.release_pid(p)
+    raise typer.Exit(code)
+
+
+@app.command("stop")
+def stop_cmd() -> None:
+    """Stop the background run of this project."""
+    typer.echo(runner.stop(proj.load()))
 
 
 # --- mem --------------------------------------------------------------------------------------
@@ -244,3 +327,7 @@ def mem_index(
 
 def main() -> None:
     app()
+
+
+if __name__ == "__main__":
+    main()

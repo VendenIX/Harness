@@ -124,6 +124,17 @@ def upgrade(root: Path, apply: bool = False) -> Report:
     for rel, text in template_files(values).items():
         dest = p.root / rel
         wanted = _blocks(text)
+        if str(rel) in MERGE_LINES and dest.exists():
+            lines = dest.read_text(encoding="utf-8").splitlines()
+            missing = [ln for ln in text.splitlines() if ln and ln not in lines]
+            if missing:
+                report.updated.append(str(rel))
+                report.diffs.append(f"{rel}: add lines\n" + "\n".join(f"+{m}" for m in missing))
+                if apply:
+                    sep = "" if not lines or lines[-1] == "" else "\n"
+                    dest.write_text(dest.read_text(encoding="utf-8") + sep + "\n".join(missing)
+                                    + "\n", encoding="utf-8")
+            continue
         if not dest.exists():
             if str(rel) not in MERGE_LINES:
                 report.created.append(str(rel))

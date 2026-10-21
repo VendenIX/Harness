@@ -15,7 +15,7 @@ from harness import compute
 from harness.memory import notes as mem
 from harness.project import Project
 from harness.tasks import graph as g
-from harness.tasks.model import Attempt, Closure, Gate, Graph, Task, update
+from harness.tasks.model import Attempt, Closure, Gate, Graph, OwnerGate, Review, Task, update
 
 MAX_REF_CHARS = 4000            # longer references are cut: the context stays targeted
 # orchestration writes change at every gate: they are not part of the verified state
@@ -198,10 +198,13 @@ def _git(root: Path, *args: str) -> subprocess.CompletedProcess[str]:
 
 def close(project: Project, task_id: str, status: str, *, results: str = "", handoff: str = "",
           evidence: str = "", blocked_on: str = "", handed_off_to: str = "", reason: str = "",
-          agent: str = "orchestrator", commit: bool = True) -> str:
+          question: str = "", kind: str = "challenge", agent: str = "orchestrator",
+          commit: bool = True) -> str:
     """Close a task (done, dropped, blocked) with its closure; for `done`, only on a fresh
-    passed gate and an accepted review when required. Under the per-task git policy, a done task
-    is committed alone: its files, the graph and the memory notes."""
+    passed gate and a passed review when required. Under the per-task git policy the task is
+    committed alone (its files, the graph, memory notes, reviews): a done task as finished
+    work, a blocked one marked `[blocked]`, so the working tree stays clean for the next task
+    and the owner sees everything in the branch."""
     graph = g.load_graph(project)
     t = graph.task(task_id)
     if status == "done":
@@ -209,16 +212,20 @@ def close(project: Project, task_id: str, status: str, *, results: str = "", han
             ok, why = fresh(t, project)
             if not ok:
                 raise SystemExit(f"{task_id}: {why}: `harness task verify {task_id}`")
-        if t.review_required and not (t.reviews and t.reviews[-1].verdict == "accept"):
-            raise SystemExit(f"{task_id}: review required and not accepted")
+        if t.review_required and not g.review_passed(t, graph):
+            raise SystemExit(f"{task_id}: review required and not passed (accept, or a last "
+                             "`changes` round with a follow-up task: `harness task review`)")
         if not (results or t.results):
             raise SystemExit(f"{task_id}: --results is required to close as done")
         evidence = evidence or (t.gates[-1].log if t.gates else "")
         if not evidence:
             raise SystemExit(f"{task_id}: no gate: give --evidence")
-    if status == "blocked" and not blocked_on:
-        raise SystemExit(f"{task_id}: --blocked-on is required (owner:<question> or "
-                         "external:<thing>)")
+    if status == "blocked":
+        if not blocked_on:
+            raise SystemExit(f"{task_id}: --blocked-on is required (owner:<question> or "
+                             "external:<thing>)")
+        if blocked_on.startswith("owner") and not question:
+            raise SystemExit(f"{task_id}: blocked on the owner: --question is required")
     closure = Closure(evidence=evidence, blocked_on=blocked_on, handed_off_to=handed_off_to,
                       reason=reason)
 
@@ -230,6 +237,8 @@ def close(project: Project, task_id: str, status: str, *, results: str = "", han
             task.results = results
         if handoff:
             task.handoff = handoff
+        if question:
+            task.owner_gate = OwnerGate(kind=kind, question=question)  # type: ignore[arg-type]
         outcome = {"done": "success", "dropped": "abandoned", "blocked": "failure"}[status]
         summary = (results or reason or blocked_on or handed_off_to or status).splitlines()[0]
         task.attempts.append(Attempt(date=dt.date.today(), agent=agent,
@@ -237,20 +246,98 @@ def close(project: Project, task_id: str, status: str, *, results: str = "", han
                                      summary=summary))
 
     graph = update(project.graph, change)
-    errors = g.check(graph, project)
-    mine = [e for e in errors if e.startswith(f"{task_id}:")]
-    if mine:
-        print("warning: the graph check reports for this task:\n- " + "\n- ".join(mine))
-    if status != "done" or not commit or project.config.git.commit != "per-task":
+    _warn(graph, project, task_id)
+    if status == "dropped" or not commit or project.config.git.commit != "per-task":
         return f"{task_id}: {status}"
     return _commit(project, graph.task(task_id))
 
 
+def _warn(graph: Graph, project: Project, task_id: str) -> None:
+    mine = [e for e in g.check(graph, project) if e.startswith(f"{task_id}:")]
+    if mine:
+        print("warning: the graph check reports for this task:\n- " + "\n- ".join(mine))
+
+
+def start(project: Project, task_id: str) -> str:
+    """Mark a ready task in progress (the orchestrator, before delegating it)."""
+    graph = g.load_graph(project)
+    t = graph.task(task_id)
+    if t.status not in ("todo", "failed"):
+        raise SystemExit(f"{task_id}: is {t.status}, not todo or failed")
+    done = {u.id for u in graph.tasks if u.status in ("done", "review")}
+    missing = [d for d in t.depends_on if d not in done]
+    if missing:
+        raise SystemExit(f"{task_id}: dependencies not produced yet: {', '.join(missing)}")
+
+    def change(gr: Graph) -> None:
+        gr.task(task_id).status = "in_progress"
+
+    update(project.graph, change)
+    return f"{task_id}: in_progress"
+
+
+def record_review(project: Project, task_id: str, file: str, verdict: str,
+                  followup: str = "") -> str:
+    """Record a review report (already written under docs/reviews/)."""
+    if not file.startswith("docs/reviews/") or not (project.root / file).is_file():
+        raise SystemExit(f"{file}: write the report under docs/reviews/ first")
+    if followup and verdict != "changes":
+        raise SystemExit("--followup only applies to a `changes` verdict")
+
+    def change(gr: Graph) -> None:
+        if followup and followup not in {u.id for u in gr.tasks}:
+            raise SystemExit(f"follow-up task {followup!r} is not in the graph: add it first")
+        task = gr.task(task_id)
+        task.reviews.append(Review(file=file, verdict=verdict,  # type: ignore[arg-type]
+                                   followup=followup))
+        if task.status == "in_progress":
+            task.status = "review"
+
+    graph = update(project.graph, change)
+    _warn(graph, project, task_id)
+    return f"{task_id}: review {verdict} recorded ({len(graph.task(task_id).reviews)} round(s))"
+
+
+def record_attempt(project: Project, task_id: str, outcome: str, summary: str,
+                   agent: str = "orchestrator") -> str:
+    """Record a failed attempt (back to `failed`) or a replan (back to `todo`)."""
+    status = {"failure": "failed", "replan": "todo", "abandoned": "todo"}.get(outcome)
+    if status is None:
+        raise SystemExit("outcome is failure, replan or abandoned (success: harness task close)")
+
+    def change(gr: Graph) -> None:
+        task = gr.task(task_id)
+        task.attempts.append(Attempt(date=dt.date.today(), agent=agent,
+                                     outcome=outcome,  # type: ignore[arg-type]
+                                     summary=summary))
+        task.status = status  # type: ignore[assignment]
+
+    graph = update(project.graph, change)
+    _warn(graph, project, task_id)
+    return f"{task_id}: {outcome} recorded, now {status}"
+
+
+def answer(project: Project, task_id: str, text: str) -> str:
+    """The owner answers a task's question: the task goes back to `todo`."""
+    def change(gr: Graph) -> None:
+        task = gr.task(task_id)
+        if task.owner_gate is None:
+            raise SystemExit(f"{task_id}: no owner question")
+        task.owner_gate.answer = text
+        if task.status == "blocked":
+            task.status = "todo"
+            task.closure = None
+
+    update(project.graph, change)
+    return f"{task_id}: answered, back to todo"
+
+
 def _commit(project: Project, t: Task) -> str:
     root = project.root
+    label = "done" if t.status == "done" else t.status
     branch = _git(root, "rev-parse", "--abbrev-ref", "HEAD").stdout.strip()
     if branch in project.config.git.protected:
-        return (f"{t.id}: done, NOT committed: {branch} is protected; commit from a work "
+        return (f"{t.id}: {label}, NOT committed: {branch} is protected; commit from a work "
                 "branch (git switch -c harness/<project>/<date>)")
     tracked = set(_git(root, "ls-files").stdout.splitlines())
     candidates = [*t.files, project.rel(project.graph), project.rel(project.memory),
@@ -260,20 +347,29 @@ def _commit(project: Project, t: Task) -> str:
                                            for f in tracked)]
     add = _git(root, "add", "-A", "--", *paths)
     if add.returncode != 0:
-        return f"{t.id}: done, NOT committed: git add failed: {add.stderr.strip()}"
+        return f"{t.id}: {label}, NOT committed: git add failed: {add.stderr.strip()}"
     if not _git(root, "diff", "--cached", "--name-only", "--", *paths).stdout.strip():
-        return f"{t.id}: done, nothing to commit"
+        return f"{t.id}: {label}, nothing to commit"
     gate = t.gates[-1] if t.gates else None
-    body = [t.results.strip(), ""]
+    if t.status == "done":
+        subject = f"{t.id}: {t.title}"
+        body = [t.results.strip(), ""]
+    else:
+        subject = f"{t.id} [blocked]: {t.title}"
+        why = t.owner_gate.question if t.owner_gate else ""
+        body = [f"Blocked on {t.closure.blocked_on if t.closure else '?'}.", why, ""]
     if gate:
-        body.append(f"Gate: {gate.log} (tree {gate.tree})")
+        body.append(f"Gate: {gate.log} ({'passed' if gate.passed else 'failed'}, "
+                    f"tree {gate.tree})")
     if t.reviews:
-        body.append(f"Review: {t.reviews[-1].file} ({t.reviews[-1].verdict})")
-    message = f"{t.id}: {t.title}\n\n" + "\n".join(body).strip() + "\n"
+        last = t.reviews[-1]
+        follow = f", follow-up {last.followup}" if last.followup else ""
+        body.append(f"Review: {last.file} ({last.verdict}{follow})")
+    message = subject + "\n\n" + "\n".join(b for b in body if b is not None).strip() + "\n"
     if project.config.git.trailer:
         message += f"\n{project.config.git.trailer}\n"
     done = _git(root, "commit", "-q", "-m", message, "--", *paths)
     if done.returncode != 0:
-        return f"{t.id}: done, NOT committed: {done.stderr.strip() or done.stdout.strip()}"
+        return f"{t.id}: {label}, NOT committed: {done.stderr.strip() or done.stdout.strip()}"
     sha = _git(root, "rev-parse", "--short", "HEAD").stdout.strip()
-    return f"{t.id}: done, committed {sha} on {branch}"
+    return f"{t.id}: {label}, committed {sha} on {branch}"

@@ -140,6 +140,63 @@ def test_close_blocked_needs_blocked_on(project: proj.Project) -> None:
     write_graph(project, [task("a")])
     with pytest.raises(SystemExit, match="blocked-on"):
         ops.close(project, "a", "blocked")
-    assert ops.close(project, "a", "blocked", blocked_on="external:api key") == "a: blocked"
+    assert ops.close(project, "a", "blocked", blocked_on="external:api key").startswith(
+        "a: blocked, committed")
     t = load(project.graph).task("a")
     assert t.status == "blocked" and t.attempts[-1].outcome == "failure"
+
+
+def test_last_round_changes_with_followup_closes(project: proj.Project) -> None:
+    write_graph(project, [task("a", files=["src/a.py"], validation=["true"],
+                               review_required=True)])
+    assert ops.start(project, "a") == "a: in_progress"
+    (project.root / "src").mkdir()
+    (project.root / "src" / "a.py").write_text("x = 1\n", encoding="utf-8")
+    ops.verify(load(project.graph), project, "a")
+    review = project.reviews / "a-1.md"
+    review.write_text("changes, nothing blocking\n", encoding="utf-8")
+    with pytest.raises(SystemExit, match="not in the graph"):
+        ops.record_review(project, "a", "docs/reviews/a-1.md", "changes", followup="a-rest")
+    ops.record_review(project, "a", "docs/reviews/a-1.md", "changes")
+    with pytest.raises(SystemExit, match="review required and not passed"):
+        ops.close(project, "a", "done", results="r")
+
+    data = yaml.safe_load(project.graph.read_text())
+    data["tasks"].append(task("a-rest", files=["src/a.py"], depends_on=["a"]))
+    project.graph.write_text(yaml.safe_dump(data, sort_keys=False))
+    ops.record_review(project, "a", "docs/reviews/a-1.md", "changes", followup="a-rest")
+    assert load(project.graph).task("a").status == "review"
+    message = ops.close(project, "a", "done", results="r")
+    assert "committed" in message, message
+    assert g.check(load(project.graph), project) == []
+    assert "follow-up a-rest" in git(project.root, "log", "-1", "--format=%B")
+
+
+def test_blocked_on_owner_commits_work_and_answer_reopens(project: proj.Project) -> None:
+    write_graph(project, [task("a", files=["src/a.py"])])
+    (project.root / "src").mkdir()
+    (project.root / "src" / "a.py").write_text("half done\n", encoding="utf-8")
+    with pytest.raises(SystemExit, match="--question"):
+        ops.close(project, "a", "blocked", blocked_on="owner")
+    message = ops.close(project, "a", "blocked", blocked_on="owner",
+                        question="Bubble sort on 128x128 takes 4e8 ops: shrink the image?")
+    assert "committed" in message, message
+    assert git(project.root, "log", "-1", "--format=%s").startswith("a [blocked]: title a")
+    assert git(project.root, "status", "--porcelain") == ""
+    assert g.check(load(project.graph), project) == []
+    assert ops.answer(project, "a", "yes, 64x64") == "a: answered, back to todo"
+    t = load(project.graph).task("a")
+    assert t.status == "todo" and t.owner_gate and t.owner_gate.answer == "yes, 64x64"
+    assert "- A: yes, 64x64" in ops.context(load(project.graph), project, "a")
+
+
+def test_attempt_and_start_rules(project: proj.Project) -> None:
+    write_graph(project, [task("a"), task("b", depends_on=["a"])])
+    with pytest.raises(SystemExit, match="dependencies not produced"):
+        ops.start(project, "b")
+    ops.start(project, "a")
+    assert ops.record_attempt(project, "a", "failure", "tests red") == \
+        "a: failure recorded, now failed"
+    ops.start(project, "a")                          # a failed task can be retried
+    with pytest.raises(SystemExit, match="outcome is"):
+        ops.record_attempt(project, "a", "success", "no")

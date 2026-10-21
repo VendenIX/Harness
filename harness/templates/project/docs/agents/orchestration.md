@@ -18,6 +18,11 @@ objective (written by the owner)
   -> next: next task | new attempt | replan | stop
 ```
 
+Every graph change goes through `harness task` (`start`, `verify`, `review`, `attempt`,
+`close`, `answer`); only planning (adding objectives' tasks) edits `docs/tasks/graph.yaml` by
+hand, in the format below. **Commits only happen through `harness task close`**: never ask the
+owner to commit, and never leave a task's work uncommitted at a stop.
+
 ## Roles
 
 | Role | Job | Writes | Output |
@@ -45,15 +50,21 @@ objective (written by the owner)
 3. **Choose**: `harness task ready`. A batch = tasks without a common file: they may run in
    parallel (at most 2 subagents at once, one heavy compute at a time). `human` tasks are asked
    to the owner, never simulated.
-4. **Delegate**: set `in_progress`, give the subagent the output of `harness task context <id>`
-   and nothing more. The orchestrator may do a small task itself; the review stays with a
+4. **Delegate**: `harness task start <id>`, give the subagent the output of
+   `harness task context <id>` and nothing more. The orchestrator may do a small task itself; the review stays with a
    distinct agent.
-5. **Judge the report**: status, files really changed (`git status`), numbers.
+5. **Judge the report**: status, files really changed (`git status`), numbers. A failed
+   attempt: `harness task attempt <id> failure "<cause>"`, then a new attempt with the cause in
+   the brief.
 6. **Verify**: `harness task verify <id>`. Only a passed gate on the current code allows `done`.
 7. **Review** if `review_required`: `reviewer` with the brief and the diff; save the report as
-   `docs/reviews/<id>-<n>.md` and add it to the task's `reviews`. `changes`: fixes by a **fresh**
-   agent (review file, handoff, file list), never the original agent resumed; then verify and
-   review again (2 rounds at most).
+   `docs/reviews/<id>-<n>.md`, then `harness task review <id> <file> <verdict>`. `changes`:
+   fixes by a **fresh** agent (review file, handoff, file list), never the original agent
+   resumed; then verify and review again. At the **last round** (round 2), a `changes` verdict
+   **without blocking defects** does not block the work: add a follow-up task (same objective,
+   `depends_on` the task, the remaining items as success criteria, `review_required`), record
+   the review with `--followup <new id>`, and close the task. Only a blocking defect or a
+   `reject` at the last round blocks the task.
 8. **Close**: memory notes first (only what will serve), then
    `harness task close <id> done --results "<numbers>" --handoff "<what next tasks need>"`,
    which commits the task alone on the work branch.
@@ -71,7 +82,7 @@ read-only before building on them.
 | --- | --- | --- |
 | mechanical | agent | done, visible in the commit |
 | taste | agent, then shown | recommended option taken, listed in the stop summary |
-| challenge | owner | `harness task close <id> blocked --blocked-on owner:<id>` with an `owner_gate` question; move on to independent tasks |
+| challenge | owner | `harness task close <id> blocked --blocked-on owner --question "…"` (commits the work as `[blocked]`); move on to independent tasks; the owner answers with `harness task answer <id> "…"` |
 | consent | owner | licence, priority, visible default, path outside the project, large compute: same as challenge |
 
 ## Limits and stop conditions
@@ -81,7 +92,8 @@ read-only before building on them.
 | gate or review failed | new attempt with the cause in the brief (the `attempts` history is in it) |
 | review `reject`, or approach clearly wrong | **replan** once per task (attempt `replan`, resets the failure count) |
 | `max_attempts` failures since the last replan | `blocked`: owner decision |
-| 2 review rounds without `accept` | `blocked`: owner decision |
+| last review round `changes`, no blocking defect | follow-up task for the rest, close the task (step 7) |
+| last review round with a blocking defect, or `reject` after a replan | `blocked`: owner decision |
 | a decision that belongs to the owner | stop that task, ask, never choose in their place |
 | objective reached (its `success` criteria checked by the `judge`) | **stop**: summary for the owner |
 
@@ -90,6 +102,54 @@ No endless loop: at most 2 attempts per task, 2 review rounds, 2 subagents at on
 **Stop summary**: tasks closed with their commits, numbers, reviews, taste decisions, gate
 edits, open owner questions; then the `/objective …` command to paste into a fresh session
 (remaining tasks in order, decisions already given by the owner).
+
+## Unattended runs (`--auto`)
+
+`harness run` starts fresh sessions with `/objective --auto <objective>` until the objective is
+reached, nothing can move without the owner, the window ends or the session budget is spent.
+In such a session nobody reads or answers questions:
+
+- never ask a question and never wait for an answer: a decision that belongs to the owner
+  becomes an owner question on its task (`close … blocked --blocked-on owner --question`), and
+  the session moves on to independent tasks; a `taste` decision takes the recommended option
+  and is listed in the stop summary;
+- work only on the given objective; never create, reorder or close an objective other than by
+  the `judge` confirming its success criteria;
+- process **one batch** (at most 3 tasks), close them, update `state.md`, then stop: the runner
+  starts a fresh session (short contexts are cheaper and steadier);
+- do not start a task that cannot finish before the window ends (`date`); leave it `todo`;
+- end with the stop summary: it is read later in `.harness/runs/`.
+
+## Graph format
+
+```yaml
+objectives:
+- id: mvp                       # written or approved by the owner
+  goal: one sentence
+  success: [checkable criteria]
+  stop: [conditions to give up]
+tasks:
+- id: ops-core                  # lowercase, digits, dashes
+  objective: mvp
+  title: short title
+  goal: one or two sentences
+  description: optional details
+  agent: implementer            # a role of .claude/agents/, orchestrator or human
+  priority: 2                   # 1 high .. 3 low
+  depends_on: [scaffold]
+  files: [src/core/]            # paths the task writes (parallelism guarantee)
+  success: [checkable criteria]
+  failure: [when to stop and report]
+  context: [D-002, docs/spec.md#Player]   # notes or document sections given in full
+  tags: [area/core]             # digest of the memory notes under these tags
+  validation: [npm run lint, npm test]
+  resources: {gpu: false, cpus: 0}        # heavy compute needs
+  review_required: true
+  max_attempts: 2
+```
+
+Statuses, attempts, reviews, gates, closures and owner questions are written by
+`harness task`, never by hand.
 
 ## Parallelism
 
