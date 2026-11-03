@@ -184,10 +184,11 @@ For each project, in priority order:
    ready waits on the owner) and the global session cap allows it. Command, inside the project
    sandbox (section 13):
    `claude -p --output-format stream-json --permission-mode auto "/objective --auto <objective>"`
-   from the project checkout, on the day branch (section 9). The transcript stays a normal
-   Claude Code session: the owner can open it later with `claude --resume`. (`claude --bg` is
-   not used for autonomous runs because its sessions are hosted outside the sandbox; to verify
-   in M4.)
+   from the project checkout, on the day branch (section 9), with the flags and settings of
+   section 13.2. The transcript stays in a per-session Claude Code config directory under the
+   project's `.harness/` (section 13.5, D-008); Harness prints the command that resumes it.
+   (`claude --bg` is not used for autonomous runs because its sessions are hosted outside the
+   sandbox; to verify in M4.)
    The supervisor only works on the objective the owner wrote in the registry; it never picks,
    creates or reorders objectives (section 8).
 3. **Session stopped**: read why (`claude agents --json`, last transcript lines, graph state).
@@ -422,7 +423,8 @@ projects:
 - `gpu: false`: the GPU device files are not even mounted in the project's sandbox
   (section 13), so a GPU job is impossible, not just discouraged.
 - `cpus`: hard cap for the whole session and everything it starts (cgroup quota via
-  `systemd-run --user --scope -p CPUQuota=…`; to verify in M2), on top of the leases below.
+  `systemd-run --user --scope -p CPUQuota=…`, verified on this machine; section 13.4), on top
+  of the leases below.
 
 **2. Global pool.** Usable cores = `nproc - free_cpus` (32 - 4 = 28 here). The sum of granted
 CPU leases over all projects never exceeds it, so at least 4 cores always stay free for the
@@ -456,28 +458,235 @@ Many projects under `~/Documents/P_R_O_J_E_C_T_S/` are private, so an autonomous
 not see them. Permission rules inside Claude Code are not enough (a Bash command can read any
 file the user can), so the wall is at the OS level.
 
-**Sandbox.** The supervisor starts every autonomous session inside `bwrap` (bubblewrap, already
-installed and working on this machine): a private mount namespace where `$HOME` is empty
-except for what is bound in:
+This section is the **sandbox v1 spec**, as decided by the owner on 2026-11-04 (notes D-001 to
+D-010) on the basis of [`docs/research/sandbox.md`](research/sandbox.md) (cited below as
+"research 2.2" and so on). It is not implemented yet (`docs/technical.md` section 13).
 
-| Path | Access |
-| --- | --- |
-| the project checkout | read-write |
-| Claude Code's own state (`~/.claude`, `~/.claude.json`), Harness CLI | as needed to run (exact list in M4) |
-| `~/miniconda3` (base and other envs) | read-only |
-| the project's own conda envs (`<project>/.harness/envs/` or `~/miniconda3/envs/<project>-*`) | read-write |
-| package caches (`~/.cache/pip`, conda `pkgs/`) | read-write |
-| paths granted to the project (below) | as granted |
-| `/usr`, `/etc` | read-only |
-| everything else under `/home` (other projects, `~/Documents`, `~/.ssh`, `~/.local`) | **not visible** |
+**Why a whole-session wall, and not Claude Code's native sandbox.** The native sandbox covers
+Bash commands only; the file tools, hooks and local (stdio) MCP servers stay outside it
+(research 1.1, 4). On this machine it does not even start where it matters: its seccomp helper
+fails, and nested inside a bwrap wall it cannot create its namespaces, because the stacked
+AppArmor profile `unpriv_bwrap` denies the capabilities it needs (research 1.6, 2.5; pitfall
+P-002). The owner keeps that AppArmor profile as it is, and Harness relies neither on the
+native sandbox nor on `CLAUDE_CODE_SUBPROCESS_ENV_SCRUB` inside the wall (D-004). The barrier is
+therefore one `bwrap` around the whole `claude -p` process tree; Claude Code's own permission
+settings are a second layer inside it (research 4).
 
-Network stays on (the API, pip and conda need it). Inside the sandbox there is no `sudo`
-(user namespace), and `~/.local` is not visible, so `pip install --user`, the conda base env
-and system packages cannot be modified: installing packages is possible only in the project's
-own envs.
+### 13.1 The wall
 
-**Grants, written by the owner.** Extra paths are listed in `~/.harness/grants.yaml`, a file
-outside every sandbox (agents can neither read nor edit it):
+The supervisor starts every autonomous session as
+
+```
+systemd-run --user --scope -p CPUQuota=<n*100>% \
+  bwrap --die-with-parent --unshare-all --share-net --new-session <binds below> \
+    taskset -c <lease> env OMP_NUM_THREADS=<n> ... claude -p <flags below>
+```
+
+`$HOME` is an empty tmpfs; only what the table lists is bound into it (research 2.1,
+2.2). bwrap applies mounts in argument order, so every bind comes after the tmpfs it sits in
+(research 2.1).
+
+| Path | Access | Why, source |
+| --- | --- | --- |
+| `/usr` (+ `/bin`, `/lib`, `/lib64`, `/sbin` symlinks), `/etc` | ro | system, research 2.1 |
+| `/proc`, `/dev` | fresh (`--proc`, `--dev`) | GPU device files only for a project with `gpu: true` (section 12) |
+| `/tmp`, `/run` | fresh tmpfs | `/run/user/<uid>` (session D-Bus, X cookie) is never bound, `XAUTHORITY` never passed (research 2.1) |
+| `/run/systemd/resolve` | ro | DNS: `/etc/resolv.conf` points there; without it DNS fails (research 2.1) |
+| `~/.local/share/claude/versions/<v>` + a `~/.local/bin/claude` symlink | ro | the Claude Code binary; the rest of `~/.local` stays hidden (research 2.2) |
+| per-session `CLAUDE_CONFIG_DIR` under the project's `.harness/` | rw, recreated for each session from a supervisor-owned template | settings, `.claude.json`, backups, the session's own transcript; settings files inside it (`settings.json`, `CLAUDE.md`, `agents/`, `skills/`, hooks) ro-bound from the template, or absent (research 2.2; D-008). Whether earlier sessions' directories are masked: open point (13.7) |
+| the project checkout, at its real absolute path | rw, with the ro overlays and placeholders of 13.3 | the work; same path so that a resume finds the transcript (research 2.3) |
+| `~/miniconda3` (base) | ro, with `--tmpfs ~/miniconda3/envs` on top | conda and python; other projects' envs stay hidden (research 2.2, threat table) |
+| `~/miniconda3/envs/harness-stable` | ro | `harness hook ...` runs inside the session (research 2.2) |
+| the project's own envs (`<project>/.harness/envs/` or `~/miniconda3/envs/<project>-*`) | rw | installs happen only there |
+| `~/miniconda3/pkgs` | ro, shared | package cache (D-006) |
+| a per-project conda package cache, listed **first** in `pkgs_dirs` | rw | new downloads land there, not in the shared cache (D-006) |
+| paths granted to the project (below) | as granted | grants |
+| everything else under `/home`: other projects, `~/Documents`, `~/.ssh`, the rest of `~/.local`, **all of `~/.claude` and `~/.claude.json`**, the owner's `.credentials.json`, `~/.harness/` | **not visible** | research 2.2; P-003 |
+
+Never bind all of `~/.claude`, nor even this project's real `~/.claude/projects/<encoded>/`:
+it holds the plaintext transcripts of every project, and its auto memory is loaded into the
+owner's next interactive session, which runs outside the wall (research 2.2; P-003).
+`~/.harness/` is not needed inside: the hooks read nothing there, and `quota.json` is
+written and read by the runner outside the wall (research 2.2). If a later hook needs one
+file, that file alone is bound, never the directory.
+
+Inside the wall there is no `sudo` (`no_new_privs`), `~/.local` is not visible and the base
+env is read-only, so `pip install --user`, the conda base env, other envs and system packages
+cannot be modified: installing packages is possible only in the project's own envs (research 3,
+"install system-wide"). The wall covers everything that runs on this machine (file tools,
+hooks, stdio MCP servers); it does not cover what runs off-machine (13.2) (research 2.1).
+
+**Environment.** bwrap keeps the supervisor's environment unless `--clearenv` is given, so any
+secret in it (API keys, tokens) reaches every command in the wall. Whether the wall starts from
+`--clearenv` plus a whitelist is an open point (13.7). The wall sets or keeps:
+
+- `HARNESS_RUN=1`: the stop hook's hand-over is skipped only when it is set, otherwise a hook
+  inside the wall starts a new `harness run` inside the wall. With `--unshare-all` the wall has
+  its own PID namespace, so the hook's `runner.pid` liveness check means nothing inside;
+  `HARNESS_RUN` is the signal to use (research 2.2; P-003);
+- `CLAUDE_CONFIG_DIR=<per-session dir>` and `CLAUDE_CODE_DISABLE_AUTO_MEMORY=1` (D-008);
+- `CLAUDE_CODE_OAUTH_TOKEN=<dedicated token>` (13.2; D-002);
+- `ENABLE_CLAUDEAI_MCP_SERVERS=false` (D-002);
+- `OMP_NUM_THREADS=<n>` and the other thread-pool variables (13.4);
+- **not** `CLAUDE_CODE_SUBPROCESS_ENV_SCRUB`: on Linux it forces every command into the native
+  sandbox, which cannot start inside the wall here; whether Bash then runs unsandboxed, is
+  refused, or Claude Code exits at startup is not documented (research 2.6; D-004, P-004).
+
+### 13.2 Credential, settings and off-machine channels
+
+**Credential (D-002).** Unattended sessions use a dedicated one-year token from
+`claude setup-token`, passed in `CLAUDE_CODE_OAUTH_TOKEN`; the owner's `.credentials.json` is
+never bound nor copied. The setup-token "can only make model requests": it cannot fetch
+claude.ai connectors nor start Remote Control (research 2.6, [authentication]). The token is
+stored outside every wall and read by the supervisor at launch; *where* is an open point
+(13.7). **The session can read it**: every Bash command and hook inherits the environment, and
+`/proc/<claude pid>/environ` is readable in the wall's single PID namespace even if the
+variable is removed from a child (research 2.6, run here; P-004). The owner accepts this
+(D-002): a leak is worth model requests on the subscription for up to a year, not the claude.ai
+account.
+
+**Settings passed per launch (D-003).** No root-owned `/etc/claude-code/managed-settings.json`:
+it would also change the owner's interactive sessions. Harness passes, at every unattended
+launch:
+
+```
+claude -p --permission-mode auto --strict-mcp-config \
+  --settings '{"permissions":{"blockReadsOutsideWorkingDirectories":true,"blockWritesOutsideWorkingDirectories":true},"disableClaudeAiConnectors":true,"autoMemoryEnabled":false}' \
+  "/objective --auto <objective>"
+```
+
+- `--strict-mcp-config` with no `--mcp-config` (or a supervisor-owned one listing no remote
+  server): project `.mcp.json` and config-directory servers are ignored, and no remote
+  (HTTP/SSE) server is reached; "servers you pass explicitly with `--mcp-config` are
+  unaffected" (research 2.6, 4; [cli-reference], [settings-reference]);
+- `disableClaudeAiConnectors: true` (honoured as `true` from any scope) plus
+  `ENABLE_CLAUDEAI_MCP_SERVERS=false` close the claude.ai connector channel, which runs
+  off-machine where the wall cannot see it (research 2.6; D-002). The setup-token cannot fetch
+  connectors anyway; both locks stay on in case the credential changes;
+- the `block*OutsideWorkingDirectories` locks are defence in depth against a wall
+  misconfiguration (research 4).
+
+**Permission mode (D-010).** Unattended sessions keep `--permission-mode auto`, today's
+`harness run` default; `dontAsk` is not added to `runner.PERMISSION_MODES`. To revisit after the
+first sandboxed runs. Never `bypassPermissions` (harness2 and qm do; harness2 documents a
+rollout that fetched its own grading rubric). The PreToolUse guard (section 7) stays, for git
+and destructive commands, failing closed when it cannot parse its input.
+
+### 13.3 Protected paths: overlays and placeholders (D-009)
+
+Inside the rw project, the wall makes read-only the same set Claude Code itself protects,
+relative to the project root (research 2.1): `.claude/` (whole directory), `.mcp.json`, shell
+startup files (`.bashrc`, `.zshrc`, `.profile`, ...), `.gitconfig`, `.vscode/`, `.idea/`,
+`.git/hooks`, `.git/config`, and top-level `HEAD`, `objects`, `refs`, `config`, `hooks`.
+`CLAUDE.md` and `AGENTS.md` stay writable: they are part of the work and reviewed at task close.
+
+- an existing path: `--ro-bind <path> <path>`;
+- a missing file: `--ro-bind /dev/null <path>`; a missing directory:
+  `--tmpfs <path> --remount-ro <path>`. **Never `--ro-bind-try`**: it skips a missing source
+  silently, and the session can then create the file on the host (research 2.1, run here;
+  P-003). bwrap cannot ro-bind a missing source otherwise.
+
+The masks leave empty placeholders (an empty `.mcp.json`, an empty `.idea/`, ...) in the
+checkout, visible in `git status` during the session; the session cannot remove or rename them
+(`EBUSY`). After the session, **also after a crash**, Harness removes each placeholder that is
+still empty and checks that none remains (D-009). How Claude Code parses an empty `.mcp.json`
+is part of the live check (13.6).
+
+### 13.4 CPU (D-007)
+
+`systemd-run --user --scope -p CPUQuota=<n*100>%` is the enforced cap: it bounds the total CPU
+time of everything in the session, the agents' own commands included. `n` is the project's
+`cpus` (section 12), and the sum over running projects keeps `free_cpus` (4) cores' worth of
+time free. `taskset -c <lease>` and `OMP_NUM_THREADS=<n>` (and similar) only make `nproc` and
+thread pools match the quota; a process can widen its own affinity again, the quota still
+holds (research 2.4, run here). No reserved cores: `AllowedCPUs=` is recorded and silently
+ignored here, because the user manager is not delegated `cpuset`, and the owner does not add
+the root drop-in that would delegate it (research 2.4; P-001). "At least 4 free cores"
+therefore means 4 cores' worth of time on average, not 4 specific cores never touched.
+
+### 13.5 Transcripts and memory (D-008)
+
+Each unattended session gets its own `CLAUDE_CONFIG_DIR` under the project's `.harness/`,
+never the real `~/.claude/projects/<encoded>/`, with auto memory off
+(`CLAUDE_CODE_DISABLE_AUTO_MEMORY=1`, and `autoMemoryEnabled: false` in `--settings`). The
+session's transcript stays there; it is not copied into `~/.claude/projects/`, so an
+unattended session writes nothing the owner's next interactive session loads. Harness prints,
+for each session, the command that resumes it from that directory (with that
+`CLAUDE_CONFIG_DIR`, from the project checkout). Plain `claude --resume` from the owner's usual
+config is expected not to see these sessions, since they live in another config directory
+(inferred, to confirm in the live check). This departs from the research, which proposed copying
+the transcript out after exit: D-008 keeps it under `.harness/`. Whether the resume works outside the wall is not verified
+(research 2.3): it is part of the live check (13.6).
+
+The per-session config directory is writable by the session: Bash inside the wall can write
+its `settings.json` or `.claude.json` and, by live reload, widen the same session (allow
+rules, hooks, MCP servers). Hence the ro binds of its settings files from a template the
+session cannot reach, the `--settings` locks, and a fresh directory per session so nothing
+carries over (research 2.2).
+
+### 13.6 One live check (D-005)
+
+The owner allows one minimal `claude -p` session inside the wall, spent by the implementation
+task to verify what the research could not: the behaviour of the setup-token inside the wall
+(OAuth), the resume of a session from its per-session config directory, how an empty
+`.mcp.json` placeholder is handled, the `dangerouslyDisableSandbox` retry under `-p`, and the
+outcome of `CLAUDE_CODE_SUBPROCESS_ENV_SCRUB=1` inside the wall (research 5, question 5).
+
+### 13.7 Accepted risks, later steps, open points
+
+**Accepted by the owner (v1):**
+
+- **Open network** (`--share-net`, D-001): a session can send out anything the wall shows it
+  (this project, its token) and reach host-local services: loopback listeners
+  (`127.0.0.1:631`, `:6463`, `:9277` here) and abstract Unix sockets (the X11 one) connect from
+  inside (research 2.1, run here). The X cookie and session D-Bus stay hidden (`--tmpfs /run`).
+- **Readable token** (D-002, P-004): the session can read and, with the open network, send
+  its own token (13.2).
+- No reserved cores: only the total CPU time is enforced (D-007).
+- Placeholders show in the checkout during a session (D-009).
+
+**Consequences of the design, noted by the research, not decided by the owner:**
+
+- The shared conda cache, bound read-only (D-006), is readable from every wall (research 5,
+  question 6).
+- `taskset` pinning is advisory: a session can widen it; only `CPUQuota` is enforced
+  (research 2.4).
+- Project files (`CLAUDE.md`, `AGENTS.md`, docs, code) are writable by design and can carry
+  text into later sessions; they are reviewed at task close (research 3, "persist / inject").
+- The per-session configuration directory is writable by the session (research 2.2).
+- bwrap passes the supervisor's environment into the wall unless `--clearenv` is used
+  (research 2.2); see the open point on the environment below.
+
+**Later, not in v1:**
+
+- a domain allowlist: `--unshare-net` plus a filtering proxy reachable from inside (a Unix
+  socket bound into the wall), `srt` or Harness's own, allowing `api.anthropic.com`,
+  `claude.ai`, `platform.claude.com`, PyPI and conda. A new tool dependency, so a new owner
+  decision; not built or tested (research 4, point 3; D-001);
+- keeping the credential out of the session's reach (a credential-holding proxy outside the
+  wall): not researched (research 2.6).
+
+**Open points (not decided):**
+
+- the environment passed into the wall: inherited from the supervisor, or `--clearenv` plus
+  a whitelist (13.1);
+- where the dedicated token is stored outside every wall, and how the supervisor reads it
+  (D-002);
+- how to revoke the setup-token: not documented on the pages read (research 2.6; D-002);
+- conda's behaviour with several `pkgs_dirs` (that it writes to the first writable one, and
+  reads the ro shared cache without trying to lock or write it): to verify by the
+  implementation task (D-006);
+- the pip cache (`~/.cache/pip`): neither the research nor the decisions cover it; without a
+  bind it lives in the tmpfs home and is lost at exit;
+- the per-session config directories of earlier sessions lie in the rw project bind
+  (`.harness/`), so a later session can read or alter them, and a resumed session reads
+  session-written text (research 2.3); whether the wall masks them is not decided;
+- the results of the live check (13.6).
+
+### 13.8 Grants, written by the owner
+
+Extra paths are listed in `~/.harness/grants.yaml`, a file outside every sandbox (agents can
+neither read nor edit it; `~/.harness/` is not bound):
 
 ```yaml
 project-a:
@@ -491,19 +700,17 @@ project-a:
 an agent can call to grant itself access. An agent that needs a path writes a `consent` request
 (section 8) with the path and the reason, and works on something else.
 
-**Inside the sandbox**, as a second layer:
+### 13.9 Inside the sandbox, as a second layer
 
-- `--permission-mode auto` with the project allowlist; never `bypassPermissions` (harness2 and
-  qm do; harness2 documents a rollout that fetched its own grading rubric);
-- the PreToolUse guard (section 7) for git and destructive commands, failing closed when it
-  cannot parse its input;
+- the permission mode, settings locks and PreToolUse guard of 13.2;
 - text read from files, web pages or other agents is data, not instructions (harness2's
   "evidence is data" boundary), stated in every role prompt;
 - each window has a turn budget per session and a task budget; usage-limit stops back off
   instead of retrying.
 
-Interactive sessions the owner starts by hand are not sandboxed (the owner watches them);
-`harness shell <project>` opens the same sandbox for a manual check.
+Interactive sessions the owner starts by hand are not sandboxed and are unchanged (the owner
+watches them; no managed settings, D-003); `harness shell <project>` opens the same sandbox
+for a manual check.
 
 ## 14. Repository layout
 
@@ -554,9 +761,11 @@ Installed with `uv tool install -e .`; `harness install-daemon` writes the syste
 
 ## 17. Open points to verify while building
 
-- M2: `systemd-run --user --scope -p CPUQuota=` works for a user session on this machine.
-- M4: exact list of Claude Code state paths the sandbox needs; whether a session started by
-  `claude -p` inside `bwrap` can be resumed outside it.
+- M2: `systemd-run --user --scope -p CPUQuota=` works for a user session on this machine:
+  verified (`docs/research/sandbox.md` section 2.4); `AllowedCPUs=` does not (section 13.4).
+- M4: the list of Claude Code state paths the sandbox needs is in section 13.1; whether a
+  session started by `claude -p` inside `bwrap` can be resumed outside it, and the other open
+  points of section 13.7, remain to verify.
 - Where the owner's datasets live (the path to grant), asked when the first grant is needed.
 
 ## 18. Improvement levers (later)

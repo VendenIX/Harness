@@ -456,7 +456,8 @@ Round 2 narrowed the cause: inside the wall the AppArmor label is
 block is specific to the stacked bwrap profile, not a general user-namespace ban.
 So on this machine, "both layered" in the literal sense (Claude Code's Bash sandbox inside
 the Harness wall) does not start. With `failIfUnavailable: true`, every Bash command would be
-refused ("Sandbox is required but failed to initialize") [sandboxing, troubleshooting].
+refused ("Sandbox is required but failed to initialize") (or Claude Code exits at startup)
+[sandboxing, troubleshooting].
 Making it work would need an AppArmor change (root, owner decision) or another outer
 mechanism. Layering of a different kind does work: the wall outside, plus permission rules
 inside (`blockReads/WritesOutsideWorkingDirectories`, `dontAsk` or `auto`, `WebFetch`

@@ -454,6 +454,16 @@ token counts are taken from the final `result` message (`usage.py`). `harness us
 aggregates them over the transcripts, and `harness watch` and the tmux view narrate the run
 live.
 
+### 9.3 Isolation
+
+As implemented, a session of `harness run` is not isolated: `runner` starts
+`claude -p ... --permission-mode <mode>` (default `auto`, from `runner.PERMISSION_MODES`) as a
+plain child process with the owner's environment plus `HARNESS_RUN=1`, the owner's Claude Code
+configuration and credential, and no CPU cap of its own. It can therefore read and write what
+the owner can, within the limits of its permission mode and of the PreToolUse guard. The
+decided sandbox (v1) that is to replace this is described in Section 13 and specified in
+`docs/design.md` section 13.
+
 ## 10. Planning under Owner Approval
 
 `harness objective new "<goal>"` (`planner.py`) runs a planning session that writes a
@@ -526,10 +536,68 @@ that a session writing only hidden memory still counts as progress.
 ## 13. Limitations and Future Work
 
 - **No sandbox and no cross-project leases.** Unattended sessions run with the permissions
-  of the chosen Claude Code permission mode; the bubblewrap sandbox, path grants and the
+  of the chosen Claude Code permission mode (9.3); the bubblewrap sandbox, path grants and the
   GPU/CPU leases shared across projects (milestone M2, `docs/design.md` sections 6, 12, 13)
   are not implemented. CPU limits apply only to gate commands, not to the agents' own
   commands.
+- **Sandbox v1: decided, not implemented.** The owner fixed its design on 2026-11-04
+  (decision notes D-001 to D-010), on the evidence of `docs/research/sandbox.md` ("research"
+  below, with its section numbers); the spec is
+  `docs/design.md` section 13. In short:
+  - *Wall.* One `bwrap --unshare-all --share-net` around the whole `claude -p` process tree,
+    since Claude Code's native sandbox confines Bash commands only and, on this machine, does
+    not start nested in bwrap nor with its seccomp helper (research 1.1, 1.6, 2.5). The home
+    directory is an empty tmpfs; bound in are the project checkout (rw, at its real path),
+    the Claude Code binary, `~/miniconda3` ro with only `harness-stable` and the project's
+    own envs visible, the shared conda package cache ro plus a per-project writable cache
+    listed first in `pkgs_dirs`, the granted paths, and `/run/systemd/resolve` ro. Neither
+    `~/.claude`, `~/.claude.json`, `~/.harness/` nor `/run/user/<uid>` is bound (research
+    2.1, 2.2; D-004, D-006).
+  - *Claude Code state.* A per-session `CLAUDE_CONFIG_DIR` under the project's `.harness/`,
+    recreated from a template for each session, its settings files bound read-only; the
+    transcript stays there, auto memory is off, and Harness prints how to resume the session
+    (research 2.2, 2.3; D-008).
+  - *Credential and channels.* A dedicated one-year `claude setup-token` in
+    `CLAUDE_CODE_OAUTH_TOKEN`, never the owner's `.credentials.json`; claude.ai connectors and
+    remote MCP servers off (`disableClaudeAiConnectors`, `ENABLE_CLAUDEAI_MCP_SERVERS=false`,
+    `--strict-mcp-config`); the `block*OutsideWorkingDirectories` locks passed with
+    `--settings` at each launch, not through root-owned managed settings, so interactive
+    sessions are unchanged; permission mode `auto` (research 2.6, 4; D-002, D-003, D-010).
+  - *Protected paths.* Claude Code's own protected-path list is overlaid read-only inside the
+    project; missing paths are masked by placeholders (`--ro-bind /dev/null`, or `--tmpfs`
+    then `--remount-ro`), which Harness removes after the session, also after a crash, and
+    checks that none remains (research 2.1; D-009).
+  - *CPU.* The session runs in `systemd-run --user --scope -p CPUQuota=<n*100>%`, which caps
+    its total CPU time; `taskset` and thread variables only size thread pools. No core is
+    reserved, so the "4 free cores" are 4 cores' worth of time on average (research 2.4;
+    D-007).
+  - *Live check.* One minimal `claude -p` session inside the wall may be spent to verify the
+    token, resume, an empty `.mcp.json`, and `CLAUDE_CODE_SUBPROCESS_ENV_SCRUB` (D-005).
+- **Sandbox v1: accepted risks.** The network stays open (D-001): a session can send out
+  what the wall shows it, and reach host-local services (loopback listeners, abstract Unix
+  sockets such as X11's) (research 2.1). The session can read its own token, from its
+  environment or from `/proc/<pid>/environ` of the `claude` process, and send it out; a leak
+  is worth model requests for up to a year (research 2.6; D-002). Consequences noted by the
+  research but not decided by the owner: the shared conda cache, bound read-only (D-006), is
+  readable from every wall; the per-session configuration is writable by the session, so it
+  can widen itself within that session (research 2.2); bwrap passes the supervisor's
+  environment unless `--clearenv` is used (an open point). A domain allowlist proxy
+  (`--unshare-net`) is a later step and a new dependency decision (D-001).
+- **Sandbox v1: open points.** Where the token is stored outside every wall; how to revoke
+  it (not documented on the pages read, research 2.6); conda's behaviour with several
+  `pkgs_dirs` (that it writes to the first writable one) (D-006); the pip cache, which no
+  decision covers; whether earlier sessions' configuration directories, which lie inside the
+  writable project, are masked from later sessions; and the results of the live check (D-005).
+- **Sandbox pitfalls, for the implementation.** `AllowedCPUs=` is recorded and silently
+  ignored under `systemd-run --user` here, because `cpuset` is not delegated to the user
+  manager (P-001). The native sandbox's seccomp helper fails, and a nested bwrap cannot
+  create its namespaces under the stacked AppArmor profile `unpriv_bwrap` (P-002). Binding
+  all of `~/.claude` exposes every project's transcripts; `--ro-bind-try` silently skips a
+  missing path, which the session can then create on the host; a wall that clears the
+  environment must keep `HARNESS_RUN=1`; the hook's `runner.pid` liveness check is
+  meaningless in the wall's PID namespace (P-003). The session can read its own credential,
+  and `CLAUDE_CODE_SUBPROCESS_ENV_SCRUB` must not be set inside the wall before the live
+  check, since it forces every command into a native sandbox that cannot start there (P-004).
 - **Shared working tree.** Parallel subagents are isolated only by declared files (4.4). An
   agent writing outside its declared files is detected at review, not prevented.
 - **Fingerprint scope.** Files ignored by git are not part of the code-state fingerprint
@@ -553,4 +621,6 @@ that a session writing only hidden memory still counts as progress.
   decisions.
 - `docs/agents/orchestration.md` (template under `harness/templates/project/`): the
   orchestrator protocol executed by the model.
+- `docs/research/sandbox.md`: evidence for the sandbox v1 (Claude Code's native sandbox
+  versus a bwrap wall, runs on this machine, owner questions).
 - `README.md`: installation and command summary.
