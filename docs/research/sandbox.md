@@ -528,12 +528,23 @@ cat /proc/self/attr/current                    -> bwrap//&unpriv_bwrap (enforce)
 ```
 
 The cause is the same as in 2.5: `unpriv_bwrap` denies the capabilities a nested namespace
-needs. So the likely result of setting the scrub inside the wall is that **every Bash command
-is refused**, because the required sandbox cannot start. The docs point that way: when a
-required sandbox fails, "each sandboxed command Claude runs is refused ... the refused command
-doesn't run unsandboxed", and "In a Linux session with `CLAUDE_CODE_SUBPROCESS_ENV_SCRUB` set,
-every command runs sandboxed, so excluded commands and commands you type are refused too"
-([sandboxing], "Commands are refused with `Sandbox is required`"). **Not verified in a live
+needs. So the scrub's PID namespace cannot be created inside the wall. The docs describe three
+outcomes when the sandbox cannot run, and do not settle which applies to a scrub session whose
+sandbox cannot start:
+- **unsandboxed fallback** (default): "By default, if the sandbox can't start because a
+  dependency is missing or the platform is unsupported, Claude Code runs commands without
+  sandboxing" ([sandboxing], line 100 of the fetched page);
+- **exit at startup**, with `sandbox.failIfUnavailable`: "a missing dependency such as
+  bubblewrap on Linux blocks Claude Code from starting rather than falling back to unsandboxed
+  execution" ([sandboxing], line 719);
+- **refusal after start**, also only with `sandbox.failIfUnavailable`: "If you require the
+  sandbox with `sandbox.failIfUnavailable` and it fails in one of these ways after Claude Code
+  starts, each sandboxed command Claude runs is refused ... the refused command doesn't run
+  unsandboxed", and "In a Linux session with `CLAUDE_CODE_SUBPROCESS_ENV_SCRUB` set, every
+  command runs sandboxed, so excluded commands and commands you type are refused too"
+  ([sandboxing], "Commands are refused with `Sandbox is required`").
+
+The docs do not say whether the scrub changes the default fallback. **Not verified in a live
 session**: it needs one live `claude -p` session, which
 was not started (owner question 5). Outside the wall, the scrub works only where the native
 sandbox works. On this machine the seccomp layer fails there too, unless
@@ -601,7 +612,7 @@ Code's own checks, not by the kernel.
 | persist / inject into the owner's next interactive session | memory and transcripts under `~/.claude`: protected (group 4); project `CLAUDE.md`/`AGENTS.md`, docs, code: writable (that is the work) | same; Edit of `~/.claude` outside the working directory | auto memory and transcripts: closed with a fresh transcript directory, auto memory off and a supervisor copy-out (2.2); round 1's rw bind of the real directory was **open**. Project files: open by design, reviewed at task close |
 | read / exfiltrate the session's own credential (`CLAUDE_CODE_OAUTH_TOKEN` or `.credentials.json`) | env var: **readable** by default ("Inherited from Claude Code, including any secrets"); `sandbox.credentials.envVars` deny or the scrub unsets it. On Linux the scrub adds a PID namespace against `/proc/<pid>/environ`, and it forces every command sandboxed, which fails inside the wall here (2.6). File: hidden with `denyRead ~` | file outside the working directory: blocked (app); the env var is not a file-tool concern | **readable**: env by `echo`/`/proc/<claude pid>/environ` (run here: the `/proc` read works in the wall's single PID namespace), file by `cat`. **Exfiltration open** with `--share-net`; with `--unshare-net` + allowlist, limited to allowed hosts and fronting. Not closable inside the wall on this machine (a credential proxy outside the wall: not researched) (2.6) |
 | hooks / local (stdio) MCP servers misbehave | not covered (run outside the sandbox) | not covered | covered (inside the wall) |
-| remote (HTTP/SSE) MCP servers and claude.ai connectors (off-machine write channels) | not covered | not covered | **not covered**: they run off-machine. Closed by `disableClaudeAiConnectors: true` (true from any scope wins), `--strict-mcp-config`, and the setup-token (cannot fetch connectors) [settings-reference], [cli-reference], [authentication]. Not tested in a live session |
+| remote (HTTP/SSE) MCP servers and claude.ai connectors (off-machine write channels) | not covered | not covered | **not covered**: they run off-machine. Closed by `disableClaudeAiConnectors: true` (true from any scope wins), `--strict-mcp-config` (with no `--mcp-config`, or a supervisor-owned one with no remote server), and the setup-token (cannot fetch connectors) [settings-reference], [cli-reference], [authentication]. Not tested in a live session |
 | CPU beyond quota | not covered | not covered | total CPU covered by `systemd-run --user --scope -p CPUQuota` (run here); core pinning only advisory (`taskset`, undoable, run here); `AllowedCPUs` ignored without cpuset delegation (run here) |
 
 ## 4. Recommendation
@@ -692,7 +703,8 @@ native Bash sandbox for this machine's unattended runs.**
    wall of a copied-out transcript, how an empty `.mcp.json` placeholder is handled, the
    `dangerouslyDisableSandbox` retry under `-p`, the native sandbox's seccomp fallback, and
    what `CLAUDE_CODE_SUBPROCESS_ENV_SCRUB=1` does inside the wall (every Bash command
-   refused, or a fallback; whether it removes `CLAUDE_CODE_OAUTH_TOKEN`)?
+   (unsandboxed fallback, exit at startup or refusal of every Bash command; whether it removes
+   `CLAUDE_CODE_OAUTH_TOKEN`)?
 6. **Conda package cache:** keep `~/miniconda3/pkgs` shared and writable (cache poisoning
    possible across projects; it is also readable from every wall), or give each project its
    own `pkgs_dirs` (more disk, more downloads)?
