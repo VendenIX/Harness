@@ -10,8 +10,8 @@ from typing import Annotated
 
 import typer
 
+from harness import errors, registry, runner, scaffold, watch
 from harness import project as proj
-from harness import registry, runner, scaffold, watch
 from harness import visibility as vis
 from harness.memory import notes as mem
 from harness.tasks import graph as g
@@ -516,7 +516,11 @@ def mem_index(
 
 
 def main() -> None:
-    app()
+    try:
+        app()
+    except errors.FileFormatError as e:     # an agent reads this: no traceback
+        typer.echo(f"error: {e}", err=True)
+        raise SystemExit(1) from None
 
 
 if __name__ == "__main__":

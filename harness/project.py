@@ -7,8 +7,9 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
 
-import yaml
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
+
+from harness import errors
 
 CONFIG = Path(".harness") / "project.yaml"
 
@@ -127,5 +128,8 @@ def find_root(start: Path | None = None) -> Path:
 
 def load(start: Path | None = None) -> Project:
     root = find_root(start)
-    data = yaml.safe_load((root / CONFIG).read_text(encoding="utf-8")) or {}
-    return Project(root, ProjectConfig.model_validate(data))
+    data = errors.load_yaml(root / CONFIG, str(CONFIG)) or {}
+    try:
+        return Project(root, ProjectConfig.model_validate(data))
+    except ValidationError as e:
+        raise errors.from_validation(str(CONFIG), e, data) from e

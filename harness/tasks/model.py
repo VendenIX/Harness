@@ -13,7 +13,9 @@ from pathlib import Path
 from typing import Literal
 
 import yaml
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
+
+from harness import errors
 
 Status = Literal["todo", "in_progress", "review", "done", "failed", "blocked", "dropped"]
 OPEN: set[str] = {"todo", "in_progress", "review", "failed", "blocked"}
@@ -142,7 +144,19 @@ class Graph(_Model):
 
 
 def load(path: Path) -> Graph:
-    return Graph.model_validate(yaml.safe_load(path.read_text(encoding="utf-8")) or {})
+    """The graph; an invalid file raises errors.FileFormatError (file, location, cause)."""
+    label = _label(path)
+    data = errors.load_yaml(path, label) or {}
+    try:
+        return Graph.model_validate(data)
+    except ValidationError as e:
+        raise errors.from_validation(label, e, data) from e
+
+
+def _label(path: Path) -> str:
+    """`docs/tasks/graph.yaml` when the path is inside a project, the path otherwise."""
+    parts = path.resolve().parts
+    return "/".join(parts[-3:]) if parts[-3:-1] == ("docs", "tasks") else str(path)
 
 
 def dump(graph: Graph) -> str:
