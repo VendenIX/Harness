@@ -27,7 +27,7 @@ def project(tmp_path: Path) -> proj.Project:
     git(root, "init", "-q", "-b", "main")
     git(root, "config", "user.email", "test@example.com")
     git(root, "config", "user.name", "Test")
-    scaffold.init(root, "demo", "generic")
+    scaffold.init(root, "demo", "generic", visibility="tracked")
     git(root, "add", "-A")
     git(root, "commit", "-q", "-m", "scaffold")
     git(root, "switch", "-q", "-c", "harness/demo/2026-10-21")

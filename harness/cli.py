@@ -12,6 +12,7 @@ import typer
 
 from harness import project as proj
 from harness import registry, runner, scaffold, watch
+from harness import visibility as vis
 from harness.memory import notes as mem
 from harness.tasks import graph as g
 from harness.tasks import ops
@@ -48,10 +49,13 @@ def init(
     path_prepend: Annotated[list[str] | None, typer.Option(
         "--path-prepend", help="directory put first on PATH for gates (repeatable)")] = None,
     register: Annotated[bool, typer.Option(help="add to ~/.harness/projects.yaml")] = True,
+    visibility: Annotated[str, typer.Option(
+        help="new project: private (agent files out of the project repo), knowledge, "
+             "tracked")] = "private",
     verbose: Annotated[bool, typer.Option("-v")] = False,
 ) -> None:
     """Create the Harness structure in a project; never overwrites a file."""
-    report = scaffold.init(path, name, profile, path_prepend)
+    report = scaffold.init(path, name, profile, path_prepend, visibility)
     _print_report(report, verbose)
     root = path.resolve()
     if register and registry.register(name or root.name, root):
@@ -307,6 +311,23 @@ def objective_list() -> None:
 
 
 # --- run --------------------------------------------------------------------------------------
+
+@app.command("visibility")
+def visibility_cmd(
+    mode: Annotated[str | None, typer.Argument(
+        help="private | knowledge | tracked; none: show where agent files are versioned")] = None,
+    dry_run: Annotated[bool, typer.Option("--dry-run", help="print the plan only")] = False,
+    commit: Annotated[bool, typer.Option(help="commit the project repo change")] = True,
+) -> None:
+    """Where agent files are versioned: the project repo, or the local sidecar .harness/git."""
+    p = proj.load()
+    if mode is None:
+        typer.echo(vis.status(p.root, p.config.git.visibility))
+        return
+    for line in vis.switch(p.root, p.config.git.visibility, mode, p.config.git.protected,
+                           dry_run=dry_run, commit=commit):
+        typer.echo(line)
+
 
 @app.command("run")
 def run_cmd(

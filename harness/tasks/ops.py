@@ -12,6 +12,7 @@ import subprocess
 from pathlib import Path
 
 from harness import compute
+from harness import visibility as vis
 from harness.memory import notes as mem
 from harness.project import Project
 from harness.tasks import graph as g
@@ -336,23 +337,26 @@ def answer(project: Project, task_id: str, text: str) -> str:
 
 
 def _commit(project: Project, t: Task) -> str:
+    """Commit the task alone. Paths the visibility mode hides (graph, memory, reviews, agent
+    tooling under `private`) go to the sidecar repository, after the project commit; the
+    project commit message then carries only the title and results, the sidecar one the
+    full record (task id, gate, review)."""
     root = project.root
+    mode = project.config.git.visibility
     label = "done" if t.status == "done" else t.status
     branch = _git(root, "rev-parse", "--abbrev-ref", "HEAD").stdout.strip()
     if branch in project.config.git.protected:
         return (f"{t.id}: {label}, NOT committed: {branch} is protected; commit from a work "
                 "branch (git switch -c harness/<project>/<date>)")
-    tracked = set(_git(root, "ls-files").stdout.splitlines())
     candidates = [*t.files, project.rel(project.graph), project.rel(project.memory),
                   project.rel(project.reviews)]
-    paths = [p for p in candidates
+    shown = [p for p in candidates if not vis.is_hidden(p, mode)]
+    hidden = [p for p in candidates if vis.is_hidden(p, mode)]
+    tracked = set(_git(root, "ls-files").stdout.splitlines())
+    paths = [p for p in shown
              if (root / p).exists() or any(f == p or f.startswith(p.rstrip("/") + "/")
                                            for f in tracked)]
-    add = _git(root, "add", "-A", "--", *paths)
-    if add.returncode != 0:
-        return f"{t.id}: {label}, NOT committed: git add failed: {add.stderr.strip()}"
-    if not _git(root, "diff", "--cached", "--name-only", "--", *paths).stdout.strip():
-        return f"{t.id}: {label}, nothing to commit"
+
     gate = t.gates[-1] if t.gates else None
     if t.status == "done":
         subject = f"{t.id}: {t.title}"
@@ -368,17 +372,50 @@ def _commit(project: Project, t: Task) -> str:
         last = t.reviews[-1]
         follow = f", follow-up {last.followup}" if last.followup else ""
         body.append(f"Review: {last.file} ({last.verdict}{follow})")
-    message = subject + "\n\n" + "\n".join(b for b in body if b is not None).strip() + "\n"
+    full = subject + "\n\n" + "\n".join(b for b in body if b is not None).strip() + "\n"
+    if hidden:      # the project history shows the work, not the agentic record
+        message = (t.title if t.status == "done" else f"[blocked] {t.title}") + "\n\n" + (
+            t.results.strip() if t.status == "done" else "") + "\n"
+        message = message.rstrip("\n") + "\n"
+    else:
+        message = full
     if project.config.git.trailer:
         message += f"\n{project.config.git.trailer}\n"
-    done = _git(root, "commit", "-q", "-m", message, "--", *paths)
-    if done.returncode != 0:
-        return f"{t.id}: {label}, NOT committed: {done.stderr.strip() or done.stdout.strip()}"
-    sha = _git(root, "rev-parse", "--short", "HEAD").stdout.strip()
-    message = f"{t.id}: {label}, committed {sha} on {branch}"
-    if project.config.git.push == "work-branch":
-        message += "; " + push_work_branch(project, branch)
-    return message
+
+    sha = ""
+    if paths:
+        add = _git(root, "add", "-A", "--", *paths)
+        if add.returncode != 0:
+            return f"{t.id}: {label}, NOT committed: git add failed: {add.stderr.strip()}"
+        if _git(root, "diff", "--cached", "--name-only", "--", *paths).stdout.strip():
+            done = _git(root, "commit", "-q", "-m", message, "--", *paths)
+            if done.returncode != 0:
+                return (f"{t.id}: {label}, NOT committed: "
+                        f"{done.stderr.strip() or done.stdout.strip()}")
+            sha = _git(root, "rev-parse", "--short", "HEAD").stdout.strip()
+    side = ""
+    side_error = ""
+    if hidden:
+        vis.ensure_sidecar(root)
+        head = sha or _git(root, "rev-parse", "--short", "HEAD").stdout.strip() or "-"
+        try:
+            side = vis.sidecar_commit(root, hidden, full + f"\nProject: {head}\n")
+        except RuntimeError as e:
+            side_error = str(e)
+    if not sha and not side:
+        if side_error:
+            return f"{t.id}: {label}, NOT committed: sidecar commit failed: {side_error}"
+        return f"{t.id}: {label}, nothing to commit"
+    parts = [f"committed {sha} on {branch}"] if sha else ["no project change"]
+    if side:
+        parts.append(f"sidecar {side}")
+    if side_error:
+        parts.append(f"sidecar commit FAILED (graph/memory not versioned yet, still on disk): "
+                     f"{side_error}")
+    result = f"{t.id}: {label}, " + "; ".join(parts)
+    if sha and project.config.git.push == "work-branch":
+        result += "; " + push_work_branch(project, branch)
+    return result
 
 
 def push_work_branch(project: Project, branch: str) -> str:

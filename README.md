@@ -37,6 +37,8 @@ harness task close <id> done --results "…"          # close; commits the task 
 
 harness task start | review | attempt | answer      # every status change goes through here
 
+harness visibility [private|knowledge|tracked] [--dry-run]   # where agent files are versioned
+
 harness mem new decision "Title" --tag area/ui      # one note per item, next free id
 harness mem lint | digest --tag area/ui | show D-001 | index
 

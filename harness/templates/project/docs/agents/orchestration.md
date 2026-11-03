@@ -208,6 +208,7 @@ with the answers.
 | what did the reviewer say? | `docs/reviews/` and the task's `reviews` |
 | did the gate really pass, on this code? | the task's `gates`, logs in `.harness/gates/`, `harness task fresh <id>` |
 | why this choice? already tried? | `harness mem digest`, `docs/memory/INDEX.md` |
+| history of the graph, memory, reviews, agent files | `harness visibility` says where they are versioned; under `private` (or `knowledge` for the agent files) they are in the sidecar: `git --git-dir=.harness/git --work-tree=. log -- <path>` (same for `show HEAD:<path>`) |
 <!-- harness:managed end protocol -->
 
 ## Project-specific additions

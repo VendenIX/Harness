@@ -15,7 +15,7 @@ from pathlib import Path
 import yaml
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
-from harness import runner
+from harness import runner, visibility
 from harness.project import Project
 from harness.tasks import graph as g
 from harness.tasks.model import Graph, Objective, Task, update
@@ -150,7 +150,8 @@ def plan(project: Project, goal: str, objective_id: str | None = None, feedback:
 def _changes(project: Project) -> set[str]:
     out = subprocess.run(["git", "status", "--porcelain"], cwd=project.root,
                          capture_output=True, text=True, check=False).stdout
-    return {ln[3:] for ln in out.splitlines() if not ln[3:].startswith(".harness/")}
+    side = visibility.sidecar_mark(project.root).partition("\n")[2]    # hidden paths
+    return {ln[3:] for ln in (out + side).splitlines() if not ln[3:].startswith(".harness/")}
 
 
 def show(path: Path) -> str:

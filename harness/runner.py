@@ -21,7 +21,7 @@ import time
 from dataclasses import dataclass
 from pathlib import Path
 
-from harness import usage
+from harness import usage, visibility
 from harness.project import Project
 from harness.tasks import graph as g
 from harness.tasks.model import Graph
@@ -96,7 +96,8 @@ def progress_mark(project: Project) -> str:
     graph_text = project.graph.read_text(encoding="utf-8")
     head = _git(project.root, "rev-parse", "HEAD")
     status = _git(project.root, "status", "--porcelain")
-    return hashlib.sha256(f"{graph_text}\n{head}\n{status}".encode()).hexdigest()[:12]
+    side = visibility.sidecar_mark(project.root)      # hidden memory and reviews
+    return hashlib.sha256(f"{graph_text}\n{head}\n{status}\n{side}".encode()).hexdigest()[:12]
 
 
 def ensure_branch(project: Project) -> str:

@@ -21,6 +21,7 @@ from typing import Any
 import yaml
 
 from harness import __version__
+from harness import visibility as vis
 
 BLOCK = re.compile(
     r"(?P<begin><!-- harness:managed begin (?P<name>[a-z0-9-]+)[^>]*-->\n)"
@@ -68,12 +69,14 @@ def template_files(values: dict[str, str]) -> dict[Path, str]:
     return out
 
 
-def _values(root: Path, name: str, profile: str, path_prepend: list[str]) -> dict[str, str]:
+def _values(root: Path, name: str, profile: str, path_prepend: list[str],
+            visibility: str = "private") -> dict[str, str]:
     if profile not in PROFILES:
         raise SystemExit(f"unknown profile {profile!r} (profiles: {', '.join(PROFILES)})")
     return {"name": name, "date": dt.date.today().isoformat(), "version": __version__,
             "profile": profile, "commands": PROFILES[profile]["commands"],
-            "path_prepend": yaml.safe_dump(path_prepend, default_flow_style=True).strip()}
+            "path_prepend": yaml.safe_dump(path_prepend, default_flow_style=True).strip(),
+            "visibility": visibility}
 
 
 def merge_settings(current: dict[str, Any], wanted: dict[str, Any]) -> dict[str, Any]:
@@ -115,13 +118,24 @@ def _merged_json(dest: Path, text: str) -> str | None:
 
 
 def init(root: Path, name: str | None = None, profile: str = "generic",
-         path_prepend: list[str] | None = None) -> Report:
+         path_prepend: list[str] | None = None, visibility: str = "private") -> Report:
+    """Create what is missing. `visibility` applies to a new project; an existing
+    project.yaml keeps its own (absent: tracked, the behaviour it was created with)."""
+    from harness import project as proj
+
     root = root.resolve()
     root.mkdir(parents=True, exist_ok=True)
-    values = _values(root, name or root.name, profile, path_prepend or [])
+    if visibility not in vis.MODES:
+        raise SystemExit(f"unknown visibility {visibility!r} ({', '.join(vis.MODES)})")
+    config = root / proj.CONFIG
+    if config.is_file():
+        visibility = proj.load(root).config.git.visibility
+    values = _values(root, name or root.name, profile, path_prepend or [], visibility)
     report = Report()
     for rel, text in template_files(values).items():
         dest = root / rel
+        if str(rel) in MERGE_LINES and visibility == "private":
+            continue                    # the ignore lines go to .git/info/exclude
         if str(rel) in MERGE_LINES and dest.exists():
             have = dest.read_text(encoding="utf-8").splitlines()
             missing = [ln for ln in text.splitlines() if ln and ln not in have]
@@ -153,6 +167,7 @@ def init(root: Path, name: str | None = None, profile: str = "generic",
     elif not claude.is_symlink():
         report.notes.append("CLAUDE.md exists as a file: merge it into AGENTS.md and replace it "
                             "with a symlink (`ln -sf AGENTS.md CLAUDE.md`) when ready")
+    report.notes += vis.setup(root, visibility)
     return report
 
 
@@ -167,11 +182,13 @@ def upgrade(root: Path, apply: bool = False) -> Report:
 
     p = proj.load(root)
     cfg = p.config
-    values = _values(p.root, cfg.name, cfg.profile, cfg.path_prepend)
+    values = _values(p.root, cfg.name, cfg.profile, cfg.path_prepend, cfg.git.visibility)
     report = Report()
     for rel, text in template_files(values).items():
         dest = p.root / rel
         wanted = _blocks(text)
+        if str(rel) in MERGE_LINES and cfg.git.visibility == "private":
+            continue                    # private: ignore lines live in .git/info/exclude
         if str(rel) in MERGE_LINES and dest.exists():
             lines = dest.read_text(encoding="utf-8").splitlines()
             missing = [ln for ln in text.splitlines() if ln and ln not in lines]

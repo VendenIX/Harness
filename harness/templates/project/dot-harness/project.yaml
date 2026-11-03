@@ -6,6 +6,7 @@ profile: {{profile}}
 path_prepend: {{path_prepend}}
 max_parallel: 2
 git:
+  visibility: {{visibility}}      # private | knowledge | tracked: `harness visibility`
   commit: per-task          # owner: agents never commit; per-task: `harness task close` commits
   protected: [main, master]
   push: never               # never | work-branch: push the work branch after each task commit

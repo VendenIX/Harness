@@ -2,7 +2,7 @@
 
 Status: living document, first version (2026-11-03). It describes the system **as
 implemented** on the branch `feat/session-handoff`; intended but unimplemented behaviour is
-confined to Section 12 and to `docs/design.md`, which remains the statement of intent. Where
+confined to Section 13 and to `docs/design.md`, which remains the statement of intent. Where
 the two documents disagree, the code and this document prevail.
 
 ## Abstract
@@ -102,6 +102,7 @@ The modules map onto the concerns of this document as follows.
 | `planner.py` | objective proposals under owner approval | 10 |
 | `scaffold.py` | `init` and `upgrade` | 11 |
 | `compute.py` | CPU limits of gate commands | 5.3 |
+| `visibility.py` | where agentic files are versioned | 12 |
 
 ## 3. Project Model and Configuration
 
@@ -273,6 +274,12 @@ id and title, the results (or the blocking reason and question, with a `[blocked
 and references to the gate log and the last review. With `git.push: work-branch` the work
 branch is pushed afterwards; a failed or timed-out push keeps the commit locally. Harness
 never merges: the owner reviews the branch commit by commit.
+
+When the visibility mode hides some of these paths (Section 12), the commit is split: the
+visible paths are committed to the project repository first, with a message reduced to the
+title and results, and the hidden ones (typically graph, memory and reviews) are then
+committed to the sidecar repository with the full record and the project commit id. A failed
+sidecar commit is reported and never rolls back the project commit; the files remain on disk.
 
 ```mermaid
 sequenceDiagram
@@ -460,7 +467,8 @@ proposal receives one retry with the errors. Nothing enters the graph until the 
 ## 11. Scaffolding and Upgrades
 
 `harness init` creates every missing template file and never overwrites an existing one.
-Two kinds of files are merged instead: `.gitignore` is completed line by line, and
+Two kinds of files are merged instead: `.gitignore` is completed line by line (except in
+`private` mode, where the ignore lines go to `info/exclude`, Section 12), and
 `.claude/settings.json` receives the Harness hooks, permissions and environment keys while
 preserving the project's own. `CLAUDE.md` is created as a symbolic link to `AGENTS.md`.
 Template files contain *managed blocks* delimited by `<!-- harness:managed begin <name> -->`
@@ -468,7 +476,54 @@ and `<!-- harness:managed end <name> -->`; `harness upgrade` reports the differe
 the managed blocks of a project and those of the current templates, and `--apply` rewrites
 only those blocks, leaving project-specific text intact.
 
-## 12. Limitations and Future Work
+## 12. Visibility of Agentic Files
+
+The files Harness adds to a project fall into three families: *runtime* state (gate logs,
+transcripts, locks), always ignored; *tooling* (`AGENTS.md`, `CLAUDE.md`, `.claude/`,
+`.harness/project.yaml`, `docs/agents/`), the configuration of the agents, comparable to an
+editor's settings folder; and *knowledge* (`docs/memory/`, `docs/tasks/`, `docs/reviews/`),
+the decisions, experiments, plan and reviews produced by the work. Tooling is not part of the
+deliverable; knowledge may or may not be meant for collaborators. The key `git.visibility`
+selects one of three modes:
+
+| Mode | Project repository tracks | Sidecar tracks |
+| --- | --- | --- |
+| `private` (default of new projects) | neither family | tooling and knowledge |
+| `knowledge` | knowledge | tooling |
+| `tracked` (projects created before the key existed) | both | nothing |
+
+**Mechanism.** Hidden paths are listed in a managed block of the project repository's
+`info/exclude`, a local ignore file that is never committed; in `private` mode the runtime
+patterns are moved there as well, so that the project's `.gitignore` carries no trace of the
+tool. Excluding alone would leave the hidden files unversioned, losing their history and the
+ability to compare with a previous state; they are therefore versioned in a *sidecar*
+repository, `.harness/git`, used as `git --git-dir=.harness/git --work-tree=.`. It has no
+remote, so it cannot be pushed by accident, and its own exclude file keeps runtime state out.
+
+**Search.** Claude Code's search tools are backed by ripgrep, which honours
+`info/exclude`: an excluded `docs/memory/` would be skipped *silently* by agent searches, a
+failure that looks like the absence of a relevant note. Harness therefore writes a managed
+block of negations (`!docs/memory/`, ...) to a `.ignore` file, which ripgrep reads with a
+higher precedence than git's ignore files, and excludes `.ignore` itself. A test checks that
+`rg` finds a note under a hidden path and still skips runtime files.
+
+**Switching.** `harness visibility <mode>` writes the mode to `project.yaml`, commits the
+paths it hides to the sidecar, rewrites the two managed blocks and the Harness lines of
+`.gitignore`, runs `git rm --cached` on newly hidden paths and `git add` on newly shared
+ones, and commits the result to the project repository with a neutral message. Files never
+leave the disk, the operation is idempotent, `--dry-run` prints the plan, and the switch is
+refused on a protected branch or when unrelated changes are already staged (the commit takes
+the whole index, since `git commit -- <paths>` would read the untracked files back from the
+disk). History is never rewritten: when a path to hide is reachable from a remote ref, the
+command warns that it remains in the published history. Without an argument the command
+reports, per agentic path, where it is versioned and where the mode expects it.
+
+**Interactions.** Hidden files are excluded from git's view, hence from the code-state
+fingerprint of Section 5.1, as orchestration paths already were. The progress mark of the
+runner (Section 9.2) and the stray-write check of the planner include the sidecar's state, so
+that a session writing only hidden memory still counts as progress.
+
+## 13. Limitations and Future Work
 
 - **No sandbox and no cross-project leases.** Unattended sessions run with the permissions
   of the chosen Claude Code permission mode; the bubblewrap sandbox, path grants and the
@@ -481,14 +536,13 @@ only those blocks, leaving project-specific text intact.
   (5.1); a gate does not certify generated artefacts kept in ignored paths.
 - **Self-reported context.** Session control depends on the transcript format of Claude
   Code; if usage fields are absent the hooks remain silent rather than fail.
-- **Visibility of agentic files.** All agentic files are currently tracked in the project
-  repository, so they appear in its published history, as do task ids and gate paths in
-  commit messages. A proposal under review (`PROPOSITION_masquer_fichiers_agents.yaml`)
-  introduces visibility modes (`private`, `knowledge`, `tracked`) backed by a sidecar
-  repository and `.git/info/exclude`, switchable with `harness visibility`. It notes one
-  empirical constraint: ripgrep, which backs Claude Code's search tool, honours
-  `.git/info/exclude`, so hidden memory must be re-included for search through a `.ignore`
-  file.
+- **Visibility, remaining work.** History published before a project switched to `private`
+  still contains its agentic files; a `harness publish` command that builds a clean history
+  is not implemented. The default commit trailer (`git.trailer`) still names the model, and
+  no lint yet flags memory ids or agentic terms in tracked files. Whether Claude Code's file
+  pattern search and `@` file picker honour `.ignore` like its content search has not been
+  verified. The sidecar is local: sharing hidden knowledge with collaborators through a
+  sidecar remote is not implemented.
 - **Not yet implemented from the design**: the per-window supervisor `harnessd`, the
   retrospective (meta-learning) at the end of a window, `harness review`, and the global
   Obsidian vault.

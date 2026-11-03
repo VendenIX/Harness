@@ -23,6 +23,9 @@ class _Model(BaseModel):
 
 
 class GitConfig(_Model):
+    # where agentic files are versioned (harness/visibility.py); a project.yaml without the
+    # key keeps the behaviour it was created with: everything tracked
+    visibility: Literal["private", "knowledge", "tracked"] = "tracked"
     # owner: agents never commit; per-task: `harness task close` commits each done task
     commit: Literal["owner", "per-task"] = "per-task"
     protected: list[str] = Field(default_factory=lambda: ["main", "master"])
