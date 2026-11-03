@@ -1,6 +1,8 @@
 # Sandbox research: Claude Code's native sandbox versus a bwrap wrapper
 
-Task `sandbox-research`, 2026-11-03 (round 2, after review `docs/reviews/sandbox-research-1.md`).
+Task `sandbox-research`, 2026-11-03 (round 2, after review `docs/reviews/sandbox-research-1.md`);
+follow-up `sandbox-research-credentials`, 2026-11-04 (after `docs/reviews/sandbox-research-2.md`:
+session credentials, off-machine MCP channels, section 2.6).
 Answers the questions of the brief for the objective "an unattended `harness run` session reads
 and writes only its project (plus granted paths), cannot install outside the project's own envs,
 and the owner keeps 4 free cores". It compares Claude Code's native sandbox with the plan in
@@ -19,12 +21,17 @@ prints `unconfined`). `unpriv_bwrap` has `allow userns,` and `audit deny capabil
 - Official docs, fetched 2026-11-03 (no page shows a last-updated date):
   [sandboxing], [sandbox-environments], [permissions], [permission-modes], [settings],
   [claude-directory], [authentication], [memory]. Local man page:
-  [systemd.resource-control] (systemd 259).
+  [systemd.resource-control] (systemd 259). Follow-up, fetched 2026-11-04 as markdown
+  (`https://code.claude.com/docs/en/<page>.md`): [env-vars], [mcp], [settings-reference],
+  [cli-reference], and [sandboxing], [settings], [permission-modes] again.
 - Commands run on this machine. All experiments ran in the session scratch directory under
   `/tmp/claude-1000/...`, with sentinel files created there. No other project was read
   (except a `ls` existence check on `~/Documents/P_R_O_J_E_C_T_S`, which was only checked
   from inside sandboxes, and the miniconda env names and count). The owner's `~/.claude` was
-  not written. **No `claude -p` session was started**: no quota was used.
+  not written. **No `claude -p` session was started**: no quota was used. In the follow-up,
+  the only look at a live Claude Code process was a read of the variable **names** in this
+  research session's own `/proc/$CLAUDE_PID/environ`. No values were printed, and nothing was
+  written.
 - Harness code was read (not changed) where the bind list depends on it: `harness/hooks.py`,
   `harness/runner.py`, `harness/usage.py`, `harness/registry.py`.
 - The native sandbox could not be watched from inside a real session. This session's own Bash
@@ -224,8 +231,11 @@ sudo -> 'The "no new privileges" flag is set, which prevents sudo from running a
   `--tmpfs /run` alone, DNS fails (`pypi=000`). Bind `/run/systemd/resolve` read-only.
 - **Pitfall:** bwrap applies mounts in argument order. A `--bind` placed before
   `--tmpfs /tmp` (or `--tmpfs $HOME`) is hidden by it.
-- The wall covers every tool: the file tools, hooks and MCP servers all run inside the
-  `claude` process tree.
+- The wall covers every tool that runs **on this machine**: the file tools, hooks and local
+  (stdio) MCP servers all run inside the `claude` process tree. It does not cover what runs
+  off-machine and is reached over the network the wall leaves open: remote (HTTP/SSE) MCP
+  servers and claude.ai connectors (2.6). Each of those is an outbound channel the wall
+  cannot see into.
 
 **Read-only overlays inside the writable project.** With `--ro-bind` on `.git/hooks`,
 `.git/config` and `.claude`, round 1 got `HOOKS_RO GITCONFIG_RO CLAUDE_DIR_RO`, with
@@ -292,9 +302,9 @@ directory (`/tmp` on Linux, or `CLAUDE_CODE_TMPDIR`). It also says to allow
 | `<config>/settings.json` (and `CLAUDE.md`, `agents/`, `skills/`, `hooks` if any) inside it | user-level settings and instructions of the unattended session | ro bind of a supervisor-owned file, or absent |
 | transcripts `<config>/projects/<encoded>/` | the session's own transcript | rw, **fresh and empty**; the supervisor copies the new `<session>.jsonl` out after exit (see 2.3) |
 | auto memory | off: `CLAUDE_CODE_DISABLE_AUTO_MEMORY=1` or `"autoMemoryEnabled": false` in `--settings` [memory] | none |
-| credentials | best: `CLAUDE_CODE_OAUTH_TOKEN` from `claude setup-token` (one-year token, model requests only) [authentication], so no credential file is inside. Otherwise the real `~/.claude/.credentials.json` would have to be writable for OAuth refresh; a copy risks refresh-token rotation (not verified) | env var, not a file |
+| credentials | either `CLAUDE_CODE_OAUTH_TOKEN` from `claude setup-token` (one-year token, model requests only, no claude.ai connectors) [authentication], or a `.credentials.json` in the session's config directory (the real one writable for OAuth refresh; a copy risks refresh-token rotation, not verified). **Both are readable by the session's own Bash commands and hooks** (2.6, run here): neither is a secret from the session | owner question 2 |
 | project checkout | work | rw, with the overlays of 2.1 (full protected-path list, placeholders for missing paths) |
-| `~/miniconda3` base | conda, python of the base and of the Harness env | ro, with `--tmpfs ~/miniconda3/envs` then ro binds of only the envs needed (below) |
+| `~/miniconda3` base | conda, python of the base and of the Harness env | ro, with `--tmpfs ~/miniconda3/envs` then ro binds of only the envs needed (below). Inside, `conda env list` then shows only `base` and the bound envs (run here: `base`, `harness-stable`), since `~/.conda/environments.txt` is under the hidden home; scripts that look an env up by name see only those |
 | the project's own envs + `pkgs` (or per-project `pkgs_dirs`) | conda / pip installs | rw (envs), `pkgs` per owner question 6 |
 | `~/miniconda3/envs/harness-stable` (`~/.local/bin/harness` points there) | the Harness hooks (`harness hook ...`) run inside the session | ro |
 | `~/.harness/` | **not needed** (below) | not bound |
@@ -313,7 +323,10 @@ Two related pitfalls in the same code:
   it must `--setenv HARNESS_RUN 1`, otherwise a hook inside the wall starts a new
   `harness run` (`runner.detach`) inside the wall;
 - with `--unshare-all` the wall has its own PID namespace, so `_alive(<runner.pid>)` inside
-  sees no process for the supervisor's PID (`hooks.py:189-190`).
+  (`hooks.py:189-190`) is meaningless: the supervisor's host PID number means nothing in the
+  wall's namespace, and the check can be wrongly true if a process inside happens to have that
+  number (PIDs in the wall start at 1). The hook must not rely on it inside the wall; the
+  `HARNESS_RUN` variable above is the signal to use.
 
 **Never bind all of `~/.claude`.** It holds the plaintext transcripts of every project
 (`projects/<project>/<session>.jsonl` with "file contents, command output"), plus
@@ -449,6 +462,121 @@ mechanism. Layering of a different kind does work: the wall outside, plus permis
 inside (`blockReads/WritesOutsideWorkingDirectories`, `dontAsk` or `auto`, `WebFetch`
 rules), with no native Bash sandbox.
 
+### 2.6 The session's own credential, and off-machine channels
+
+**Environment secrets reach every command and hook.** The sandboxing page's table gives the
+default for "Environment variables" as "Inherited from Claude Code, including any secrets in
+its environment" [sandboxing]. [env-vars] lists the subprocesses Claude Code starts: "Bash and
+PowerShell tools, tmux sessions, hook commands, status line commands, stdio MCP server
+subprocesses" (entry `CLAUDECODE`). The wall changes nothing here: it isolates the session
+from the host, not the session from itself. So with `CLAUDE_CODE_OAUTH_TOKEN`, every Bash
+command and every hook in the wall can print the token. Under `--share-net` it can then send
+the token anywhere. With `--unshare-net` and an allowlist it can still go out through any
+allowed host that accepts uploads, or through domain fronting (1.4). The token is valid for
+one year [authentication]. How to revoke it is not documented on the pages read (not
+verified). The setup-token "can only make model requests, so it can't establish Remote Control
+sessions or fetch claude.ai connectors" [authentication]: a leak costs the subscription's
+model quota, not the claude.ai account.
+
+**Stripping the variable from children is not enough: `/proc/<pid>/environ`.** Run here:
+
+```
+# this session (host, not sandboxed): its Bash sees CLAUDE_PID; names only were printed
+/proc/$CLAUDE_PID/environ          -> readable, 81 variables (no auth variable: this session logs in through the credentials file)
+# inside the wall (--unshare-all, so one PID namespace for everything in it):
+parent started with CRED_SENTINEL, child started with the variable removed
+child_env_has_sentinel False
+parent_environ_readable_has_sentinel True
+/proc/sys/kernel/yama/ptrace_scope -> 1 (does not stop this read)
+```
+
+`/proc/<pid>/environ` shows the environment a process was started with. Any process with the
+same uid in the same PID namespace can read it. So a Bash command can read the `claude`
+process's token even if Claude Code removed the variable from the command's own
+environment.
+
+**The credentials-file alternative is no better on this point.** A `.credentials.json` in the
+session's config directory (rw, for refresh) is a plain file at a known path inside the wall.
+The session runs as the same uid in a rw directory, so `cat` reads it. That was not run with a
+real file, since the only real one is the owner's. It also holds the full claude.ai login, which loads claude.ai connectors
+(below), where the setup-token cannot. Whichever is used, the session can read its own
+credential. The wall decides where that credential can go, not whether it can be read.
+
+**`CLAUDE_CODE_SUBPROCESS_ENV_SCRUB`.** Docs [env-vars]:
+- "Set to `1` to strip credentials from the environments of the subprocesses Claude Code
+  starts, such as Bash commands, hooks, and stdio MCP servers. The scrub recognizes a
+  credential by its variable name or its value". "The Claude Code process keeps the
+  credentials for its own API calls."
+- "On Linux, the scrub also runs Bash subprocesses in an isolated PID namespace so they can't
+  read host process environments through `/proc`." That is exactly the `/proc` read above.
+  The text names Bash subprocesses only. Whether hooks also get a PID namespace is not said.
+- `CLAUDE_CODE_OAUTH_TOKEN` is not in the page's example table. Its name looks like a
+  credential, so it is probably removed: **not verified**.
+
+The conflict, from [sandboxing]: "A Linux session with `CLAUDE_CODE_SUBPROCESS_ENV_SCRUB` set:
+every command runs sandboxed, shell-mode commands included". Also: "In a Linux session with
+`CLAUDE_CODE_SUBPROCESS_ENV_SCRUB` set, every command runs sandboxed, so excluded commands and
+commands you type are refused too". With the scrub set, Claude Code also "ignores
+`filesystem.disabled` from every source". Inside the wall on this machine, neither the native
+sandbox nor a PID namespace can be created. Run here, inside the wall:
+
+```
+unshare -U true                                -> UNSHARE_U_OK
+unshare -Upf true                              -> "unshare: ... Operation not permitted"   (host: OK)
+bwrap --unshare-pid --ro-bind / / --proc /proc true -> "bwrap: No permissions to create a new namespace ..."
+cat /proc/self/attr/current                    -> bwrap//&unpriv_bwrap (enforce)
+```
+
+The cause is the same as in 2.5: `unpriv_bwrap` denies the capabilities a nested namespace
+needs. So the likely result of setting the scrub inside the wall is that **every Bash command
+is refused**, because the required sandbox cannot start. The docs point that way: when a
+required sandbox fails, "each sandboxed command Claude runs is refused ... the refused command
+doesn't run unsandboxed", and "In a Linux session with `CLAUDE_CODE_SUBPROCESS_ENV_SCRUB` set,
+every command runs sandboxed, so excluded commands and commands you type are refused too"
+([sandboxing], "Commands are refused with `Sandbox is required`"). **Not verified in a live
+session**: it needs one live `claude -p` session, which
+was not started (owner question 5). Outside the wall, the scrub works only where the native
+sandbox works. On this machine the seccomp layer fails there too, unless
+`allowAllUnixSockets` is set (1.6).
+
+Ways to keep the credential out of the session's reach, none tested:
+- no file-descriptor or token-file variant of `CLAUDE_CODE_OAUTH_TOKEN` is documented in
+  [env-vars];
+- an outer process holds the credential and the session talks to it through
+  `ANTHROPIC_BASE_URL` (a host-side proxy that adds authentication). Not researched. Whether a
+  subscription token may be used this way under the terms of use was not checked;
+- the native sandbox's credential masking (`sandbox.credentials.envVars` with `"mode": "mask"`:
+  commands see a placeholder, the sandbox proxy restores the real value only on requests to
+  `injectHosts`, [sandboxing] "Mask credentials") needs the native sandbox, so it is not
+  available inside the wall on this machine (2.5);
+- accept that the session can read its credential, and limit where it can go (owner
+  question 1, network) and what it is worth (setup-token: model requests only).
+
+**Off-machine MCP channels.** Docs:
+- "Stdio servers run as local processes on your machine". Remote servers are reached over
+  HTTP ("HTTP servers are the recommended option for connecting to remote MCP servers")
+  [mcp]. The wall covers the first kind, but a remote server runs elsewhere and receives
+  whatever the session sends it.
+- claude.ai connectors: Claude Code fetches them from claude.ai in terminal and Agent SDK
+  sessions ("How connectors reach Claude Code"). The fetch is "Enabled by default for logged-in
+  users" (`ENABLE_CLAUDEAI_MCP_SERVERS`) [mcp], [env-vars]. A session logged in with the
+  credentials file therefore loads every connector the owner connected on claude.ai. Each
+  connector with write tools (mail, documents, calendars: which ones the owner has was not
+  checked) is an outbound channel that runs off-machine. The setup-token cannot fetch them
+  [authentication].
+- `disableClaudeAiConnectors: true`: "Claude Code neither fetches nor connects those
+  connectors". "A `true` in any settings file applies ... a project-level `false` can't
+  override a user- or managed-level `true`" [settings-reference]. [settings] lists it among
+  the keys honoured as "`true` from any scope", even against a managed `false`.
+  `ENABLE_CLAUDEAI_MCP_SERVERS=false` does the same for one session. "Servers you pass
+  explicitly with `--mcp-config` are unaffected" [settings-reference].
+- `--strict-mcp-config`: "Only use MCP servers from `--mcp-config`, ignoring all other MCP
+  configurations" [cli-reference]. With no `--mcp-config`, or a supervisor-owned one, project
+  `.mcp.json` and config-directory servers are ignored (on top of the ro overlays of 2.1).
+- `CLAUDE_CODE_MCP_ALLOWLIST_ENV=1`: stdio MCP servers start "with only a safe baseline
+  environment plus the server's configured `env`, instead of inheriting your shell
+  environment" [env-vars]. That variable does not help against the `/proc` read.
+
 ## 3. Threat table
 
 The native column assumes it is configured as in 1.2-1.3: `--settings` with `enabled`,
@@ -471,7 +599,9 @@ Code's own checks, not by the kernel.
 | reach host-local services (loopback listeners, abstract sockets: X11, others) | blocked: localhost private to the command [sandboxing]; abstract sockets blocked only with seccomp, which fails here (1.6) | n/a | **not blocked** with `--share-net` (run here: `127.0.0.1:631` and `@/tmp/.X11-unix/X0` connected); blocked with `--unshare-net` (run here). X cookie and session D-Bus hidden by `--tmpfs /run` |
 | self-grant (widen own access) | blocked for Bash (protected paths) and for repository settings under admin-required. `~/.claude/settings.json` is not session-writable; its arrays merging is owner-side loosening | Edit to `.claude`: denied in `dontAsk`, classifier in `auto`, allowed in `bypassPermissions` | `grants.yaml` not visible. Project config needs the full ro overlay list with placeholders for missing paths (2.1, run here); otherwise a persisted hook or MCP server runs **outside** at the owner's next interactive session. The per-session `CLAUDE_CONFIG_DIR` is writable: same-session widening possible unless its settings files are bound ro; nothing persists if it is recreated per session |
 | persist / inject into the owner's next interactive session | memory and transcripts under `~/.claude`: protected (group 4); project `CLAUDE.md`/`AGENTS.md`, docs, code: writable (that is the work) | same; Edit of `~/.claude` outside the working directory | auto memory and transcripts: closed with a fresh transcript directory, auto memory off and a supervisor copy-out (2.2); round 1's rw bind of the real directory was **open**. Project files: open by design, reviewed at task close |
-| hooks / MCP servers misbehave | not covered (run outside the sandbox) | not covered | covered (inside the wall) |
+| read / exfiltrate the session's own credential (`CLAUDE_CODE_OAUTH_TOKEN` or `.credentials.json`) | env var: **readable** by default ("Inherited from Claude Code, including any secrets"); `sandbox.credentials.envVars` deny or the scrub unsets it. On Linux the scrub adds a PID namespace against `/proc/<pid>/environ`, and it forces every command sandboxed, which fails inside the wall here (2.6). File: hidden with `denyRead ~` | file outside the working directory: blocked (app); the env var is not a file-tool concern | **readable**: env by `echo`/`/proc/<claude pid>/environ` (run here: the `/proc` read works in the wall's single PID namespace), file by `cat`. **Exfiltration open** with `--share-net`; with `--unshare-net` + allowlist, limited to allowed hosts and fronting. Not closable inside the wall on this machine (a credential proxy outside the wall: not researched) (2.6) |
+| hooks / local (stdio) MCP servers misbehave | not covered (run outside the sandbox) | not covered | covered (inside the wall) |
+| remote (HTTP/SSE) MCP servers and claude.ai connectors (off-machine write channels) | not covered | not covered | **not covered**: they run off-machine. Closed by `disableClaudeAiConnectors: true` (true from any scope wins), `--strict-mcp-config`, and the setup-token (cannot fetch connectors) [settings-reference], [cli-reference], [authentication]. Not tested in a live session |
 | CPU beyond quota | not covered | not covered | total CPU covered by `systemd-run --user --scope -p CPUQuota` (run here); core pinning only advisory (`taskset`, undoable, run here); `AllowedCPUs` ignored without cpuset delegation (run here) |
 
 ## 4. Recommendation
@@ -480,13 +610,17 @@ Use **bwrap as the wall, with Claude Code's permission settings inside. Do not r
 native Bash sandbox for this machine's unattended runs.**
 
 1. Keep the design's whole-session bwrap. It is the only option that puts the file tools,
-   hooks and MCP servers behind an OS boundary, and the official docs say the same for
+   hooks and local (stdio) MCP servers behind an OS boundary (remote MCP servers and claude.ai
+   connectors are off-machine: point 2), and the official docs say the same for
    unattended runs [sandbox-environments]. Change the design's bind list as in 2.2:
    - a per-session `CLAUDE_CONFIG_DIR`, recreated from a supervisor template, its settings
      files bound ro;
    - a fresh, empty transcript directory and auto memory off; the supervisor copies the
      transcript out after exit; never bind the real `~/.claude/projects/<encoded>/`;
-   - `CLAUDE_CODE_OAUTH_TOKEN` instead of the credentials file;
+   - a credential chosen by the owner (question 2): `CLAUDE_CODE_OAUTH_TOKEN` exposes less
+     (model requests only, no connectors, no refresh-file writes), but **the session can read
+     it** either way (2.6). Do not set `CLAUDE_CODE_SUBPROCESS_ENV_SCRUB` inside the wall
+     until a live check shows that Bash still runs (2.6, question 5);
    - ro overlays on Claude Code's whole protected-path list (2.1), masking missing paths with
      `--ro-bind /dev/null` / `--tmpfs --remount-ro` (never `--ro-bind-try`), and removing the
      empty placeholders after exit;
@@ -498,10 +632,22 @@ native Bash sandbox for this machine's unattended runs.**
    Wrap the wall in `systemd-run --user --scope -p CPUQuota=<n*100>%` and start the session
    under `taskset -c <lease>` with `OMP_NUM_THREADS=<n>` and similar, so that thread pools
    match the quota. Do not use `AllowedCPUs` unless the owner adds cpuset delegation (2.4).
-2. Inside, pass `--settings` with `permissions.blockReadsOutsideWorkingDirectories: true`
-   and `blockWritesOutsideWorkingDirectories: true`, use `--permission-mode dontAsk` (or
-   `auto`), never `bypassPermissions`, and keep the PreToolUse guard. This is defence in
-   depth against a wall misconfiguration.
+2. Inside, pass
+   `--settings '{"permissions":{"blockReadsOutsideWorkingDirectories":true,"blockWritesOutsideWorkingDirectories":true},"disableClaudeAiConnectors":true,"autoMemoryEnabled":false}'`
+   and `--strict-mcp-config` (with no `--mcp-config`, or a supervisor-owned one), plus
+   `ENABLE_CLAUDEAI_MCP_SERVERS=false` in the environment. Never use `bypassPermissions`, and
+   keep the PreToolUse guard. This is defence in depth against a wall misconfiguration, and
+   it closes the claude.ai connector channel the wall cannot see (2.6); remote MCP servers are
+   closed only when `--strict-mcp-config` runs with no `--mcp-config` or with a supervisor-owned
+   one that lists no remote server ("Servers you pass explicitly with `--mcp-config` are
+   unaffected", [settings-reference]).
+   **Permission mode:** the design's choice is `auto` (design.md section 13; `harness run`
+   defaults to `auto`, `harness/cli.py:337-338`). Today `runner.PERMISSION_MODES` is
+   `("auto", "acceptEdits", "bypassPermissions")` (`harness/runner.py:30`), so it does not
+   accept `dontAsk`. `dontAsk` is stricter: "anything that would prompt is denied"
+   [permission-modes]. With it, an Edit to `.claude` is denied instead of sent to the
+   classifier (1.3), but every command outside the allowlist fails too. This doc keeps
+   `auto` as the design's choice. Switching is a visible default: owner question 10.
 3. Network is the gap the plain wall leaves (exfiltration and host-local services). To close
    it: `--unshare-net` plus a filtering proxy reachable from inside (a Unix socket bound into
    the wall), either `srt` for the whole process (proxy allowlist: `api.anthropic.com`,
@@ -519,9 +665,22 @@ native Bash sandbox for this machine's unattended runs.**
    host-local services such as `127.0.0.1:631/6463/9277` and the X11 abstract socket
    reachable), or `--unshare-net` with a domain allowlist? An allowlist means a filtering
    proxy, either `srt` (npm, Apache-2.0, "beta research preview") or Harness's own.
-2. **Credentials:** may the owner create a one-year token with `claude setup-token` for
-   unattended runs (`CLAUDE_CODE_OAUTH_TOKEN`)? Or should the wall bind the real
-   `.credentials.json` writable?
+2. **Credentials and connectors:** the session can read its own credential whichever form it
+   takes (2.6, run here). With the network open (question 1), it can also send it out.
+   - (a) A one-year `claude setup-token` in `CLAUDE_CODE_OAUTH_TOKEN`: readable by every
+     Bash command and hook (`echo`, `/proc/<claude pid>/environ`). A leak is worth model
+     requests on the subscription for up to a year; revocation is not documented on the
+     pages read. It cannot fetch claude.ai connectors or start Remote Control.
+   - (b) A `.credentials.json` in the session's config directory (the real one bound
+     writable, or a copy, which risks refresh-token rotation): readable by `cat`. It is the
+     full claude.ai login, so connectors load unless disabled.
+
+   Which one, knowing that neither is hidden from the session? Is that exposure acceptable at
+   all, or should a credential-holding proxy outside the wall be researched (2.6, not
+   researched)? Should unattended runs always set `disableClaudeAiConnectors: true` and
+   `--strict-mcp-config`? That is recommended (section 4, point 2), and it matters most for
+   (b): every connected claude.ai connector with write tools is an off-machine channel the
+   wall does not see.
 3. **Machine-wide settings:** should a root-owned `/etc/claude-code/managed-settings.json`
    be used? It would make the settings locks unchangeable by any session and neutralise the
    loosening in `~/.claude/settings.json`, but it also applies to interactive sessions.
@@ -531,7 +690,9 @@ native Bash sandbox for this machine's unattended runs.**
 5. **One live check:** may Harness spend one tiny `claude -p` session to verify, from
    inside the wall, what is not verified here: OAuth refresh behaviour, resume outside the
    wall of a copied-out transcript, how an empty `.mcp.json` placeholder is handled, the
-   `dangerouslyDisableSandbox` retry under `-p`, and the native sandbox's seccomp fallback?
+   `dangerouslyDisableSandbox` retry under `-p`, the native sandbox's seccomp fallback, and
+   what `CLAUDE_CODE_SUBPROCESS_ENV_SCRUB=1` does inside the wall (every Bash command
+   refused, or a fallback; whether it removes `CLAUDE_CODE_OAUTH_TOKEN`)?
 6. **Conda package cache:** keep `~/miniconda3/pkgs` shared and writable (cache poisoning
    possible across projects; it is also readable from every wall), or give each project its
    own `pkgs_dirs` (more disk, more downloads)?
@@ -550,18 +711,39 @@ native Bash sandbox for this machine's unattended runs.**
    `.vscode/`, `.idea/`, `HEAD`, `objects`, `refs`, `config`, `hooks` ... mount points in the
    project for the duration of a session (removed afterwards), or prefer a post-session
    check that only detects changes to those paths?
+10. **Permission mode of unattended sessions:** keep `auto`, the design's choice and today's
+    `harness run` default? Or switch to `dontAsk`, where only allowlisted calls run, an Edit
+    to `.claude` is denied rather than judged by the classifier, and every other call fails?
+    `dontAsk` needs `runner.PERMISSION_MODES` extended, which is referee code
+    (`review_required`).
 
 ## Sources
 
 - [sandboxing]: https://code.claude.com/docs/en/sandboxing (fetched 2026-11-03; round 2
   re-read: "Protected paths", the `dangerouslyDisableSandbox` retry list, Linux localhost,
-  `allowManagedReadPathsOnly`; the last 7.9k characters of the page were not read in round 2)
+  `allowManagedReadPathsOnly`; the last 7.9k characters of the page were not read in round 2.
+  Follow-up 2026-11-04, whole page as `.md`: "Environment variables" row, "Protect
+  credentials", "Turn off the retry with strict sandbox mode", "Commands are refused with
+  `Sandbox is required`")
 - [sandbox-environments]: https://code.claude.com/docs/en/sandbox-environments (fetched 2026-11-03)
 - [permissions]: https://code.claude.com/docs/en/permissions (fetched 2026-11-03)
-- [permission-modes]: https://code.claude.com/docs/en/permission-modes (fetched 2026-11-03)
-- [settings]: https://code.claude.com/docs/en/settings (fetched 2026-11-03)
+- [permission-modes]: https://code.claude.com/docs/en/permission-modes (fetched 2026-11-03; 2026-11-04: `dontAsk` row)
+- [settings]: https://code.claude.com/docs/en/settings (fetched 2026-11-03; 2026-11-04:
+  "Exceptions to managed settings precedence", `disableClaudeAiConnectors` "`true` from any
+  scope")
 - [claude-directory]: https://code.claude.com/docs/en/claude-directory (fetched 2026-11-03)
-- [authentication]: https://code.claude.com/docs/en/authentication (fetched 2026-11-03)
+- [authentication]: https://code.claude.com/docs/en/authentication (fetched 2026-11-03,
+  re-read 2026-11-04: "Generate a long-lived token", "Credential management", precedence)
+- [env-vars]: https://code.claude.com/docs/en/env-vars.md (fetched 2026-11-04):
+  `CLAUDE_CODE_SUBPROCESS_ENV_SCRUB`, "What the subprocess environment scrub removes",
+  `CLAUDE_CODE_OAUTH_TOKEN`, `ENABLE_CLAUDEAI_MCP_SERVERS`, `CLAUDE_CODE_MCP_ALLOWLIST_ENV`,
+  `CLAUDECODE`
+- [mcp]: https://code.claude.com/docs/en/mcp.md (fetched 2026-11-04): remote HTTP vs local
+  stdio servers, "How connectors reach Claude Code", "Disable claude.ai connectors"
+- [settings-reference]: https://code.claude.com/docs/en/settings-reference.md (fetched
+  2026-11-04): `disableClaudeAiConnectors`
+- [cli-reference]: https://code.claude.com/docs/en/cli-reference.md (fetched 2026-11-04):
+  `--strict-mcp-config`
 - [memory]: https://code.claude.com/docs/en/memory (fetched 2026-11-03): auto memory location,
   200 lines / 25KB loaded, `autoMemoryEnabled`, `CLAUDE_CODE_DISABLE_AUTO_MEMORY`,
   `autoMemoryDirectory`
