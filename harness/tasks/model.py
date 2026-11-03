@@ -104,6 +104,8 @@ class Task(_Model):
     closure: Closure | None = None
     results: str = ""
     handoff: str = ""                           # what later tasks must know
+    started: dt.datetime | None = None          # set by `harness task start`
+    closed: dt.datetime | None = None           # set by `harness task close`
 
     @field_validator("id")
     @classmethod

@@ -2,13 +2,16 @@
 
 from __future__ import annotations
 
+import contextlib
+import os
+import sys
 from pathlib import Path
 from typing import Annotated
 
 import typer
 
 from harness import project as proj
-from harness import registry, runner, scaffold
+from harness import registry, runner, scaffold, watch
 from harness.memory import notes as mem
 from harness.tasks import graph as g
 from harness.tasks import ops
@@ -20,6 +23,9 @@ task_app = typer.Typer(no_args_is_help=True, help="Task graph: docs/tasks/graph.
 mem_app = typer.Typer(no_args_is_help=True, help="Project memory: docs/memory/ (Obsidian vault).")
 app.add_typer(task_app, name="task")
 app.add_typer(mem_app, name="mem")
+objective_app = typer.Typer(no_args_is_help=True,
+                            help="Plan a new objective without opening Claude Code.")
+app.add_typer(objective_app, name="objective")
 
 
 def _print_report(report: scaffold.Report, verbose: bool = False) -> None:
@@ -207,6 +213,99 @@ def task_answer(task_id: str, text: str) -> None:
     typer.echo(ops.answer(proj.load(), task_id, text))
 
 
+# --- objective --------------------------------------------------------------------------------
+
+def _plan_report(path: Path, errors: list[str], p: proj.Project) -> None:
+    from harness import planner
+
+    if path.is_file():
+        try:
+            typer.echo("\n" + planner.show(path))
+        except Exception as e:
+            typer.echo(f"(proposal unreadable: {e})")
+    if errors:
+        typer.echo("\nproblems:\n- " + "\n- ".join(errors))
+        typer.echo(f"\nretry: harness objective revise {path.stem} \"<what to change>\"")
+    else:
+        typer.echo(f"\napprove: harness objective approve {path.stem}"
+                   f"\nchange:  harness objective revise {path.stem} \"<feedback>\"")
+
+
+@objective_app.command("new")
+def objective_new(
+    goal: Annotated[str, typer.Argument(help="what you want, in your own words")],
+    objective_id: Annotated[str | None, typer.Option("--id", help="default: from the goal")] = None,
+    yes: Annotated[bool, typer.Option(
+        "--yes", help="approve at once when the plan passes the checks and has no question")
+    ] = False,
+    permission_mode: Annotated[str, typer.Option()] = "auto",
+    model: Annotated[str | None, typer.Option()] = None,
+) -> None:
+    """An agent proposes a breakdown (nothing else is modified); you review and approve."""
+    from harness import planner
+
+    p = proj.load()
+    path, errors = planner.plan(p, goal, objective_id, permission_mode=permission_mode,
+                                model=model)
+    if yes and not errors and not planner.load(path).questions:
+        typer.echo(planner.show(path))
+        typer.echo(planner.approve(p, path.stem))
+        return
+    _plan_report(path, errors, p)
+
+
+@objective_app.command("revise")
+def objective_revise(
+    objective_id: str,
+    feedback: Annotated[str, typer.Argument(help="what to change, answers to its questions")],
+    permission_mode: Annotated[str, typer.Option()] = "auto",
+    model: Annotated[str | None, typer.Option()] = None,
+) -> None:
+    """Re-plan with your feedback."""
+    from harness import planner
+
+    p = proj.load()
+    path, errors = planner.plan(p, "", objective_id, feedback, permission_mode, model)
+    _plan_report(path, errors, p)
+
+
+@objective_app.command("show")
+def objective_show(objective_id: str) -> None:
+    """Show a proposal."""
+    from harness import planner
+
+    p = proj.load()
+    path = planner.proposals_dir(p) / f"{objective_id}.yaml"
+    if not path.is_file():
+        raise typer.BadParameter(f"no proposal {objective_id}")
+    _plan_report(path, planner.check(p, planner.load(path)), p)
+
+
+@objective_app.command("approve")
+def objective_approve(objective_id: str) -> None:
+    """Add the proposal to the graph and commit the plan."""
+    from harness import planner
+
+    typer.echo(planner.approve(proj.load(), objective_id))
+
+
+@objective_app.command("list")
+def objective_list() -> None:
+    """Objectives of the graph and pending proposals."""
+    from harness import planner
+
+    p = proj.load()
+    graph = g.load_graph(p)
+    for o in graph.objectives:
+        tasks = [t for t in graph.tasks if t.objective == o.id]
+        done = sum(t.status == "done" for t in tasks)
+        typer.echo(f"{o.status:<8} {o.id:<20} {done}/{len(tasks)}  {o.goal[:70]}")
+    for path in sorted(planner.proposals_dir(p).glob("*.yaml")):
+        if path.name.endswith(".approved.yaml"):
+            continue
+        typer.echo(f"proposed {path.stem:<20}      harness objective show {path.stem}")
+
+
 # --- run --------------------------------------------------------------------------------------
 
 @app.command("run")
@@ -219,6 +318,14 @@ def run_cmd(
     model: Annotated[str | None, typer.Option()] = None,
     session_timeout: Annotated[int, typer.Option(help="minutes per session")] = 120,
     detach: Annotated[bool, typer.Option(help="run in the background")] = False,
+    tmux: Annotated[bool, typer.Option(
+        help="run inside tmux: run | task board + live diff, summary in the status bar")] = False,
+    plain: Annotated[bool, typer.Option(help="with --tmux: the run only, no side column")] = False,
+    ignore_quota: Annotated[bool, typer.Option(
+        help="no subscription quota threshold: go on until Claude Code refuses")] = False,
+    run_budget: Annotated[float | None, typer.Option(
+        help="API-equivalent $ for this run (default: budget.run_usd_max)")] = None,
+    quiet: Annotated[bool, typer.Option(help="no live narration, only the run log")] = False,
 ) -> None:
     """Work on one objective unattended, in fresh Claude Code sessions."""
     if permission_mode not in runner.PERMISSION_MODES:
@@ -226,22 +333,84 @@ def run_cmd(
     p = proj.load()
     chosen = runner.pick_objective(g.load_graph(p), objective)
     runner.parse_until(until)                       # fail early on a bad time
+    argv = ["run", "--objective", chosen, "--max-sessions", str(max_sessions),
+            "--permission-mode", permission_mode, "--session-timeout", str(session_timeout)]
+    argv += ["--until", until] if until else []
+    argv += ["--model", model] if model else []
+    argv += ["--ignore-quota"] if ignore_quota else []
+    argv += ["--run-budget", f"{run_budget:g}"] if run_budget is not None else []
+    if tmux:
+        name = runner.tmux(p, argv, plain)
+        typer.echo(f"tmux session {name} started; attach: tmux attach -t {name} "
+                   "(detach: Ctrl-b d; the run goes on)")
+        if os.environ.get("TMUX") is None and sys.stdout.isatty():
+            os.execvp("tmux", ["tmux", "attach", "-t", name])
+        return
     if detach:
-        argv = ["run", "--objective", chosen, "--max-sessions", str(max_sessions),
-                "--permission-mode", permission_mode, "--session-timeout", str(session_timeout)]
-        argv += ["--until", until] if until else []
-        argv += ["--model", model] if model else []
         pid = runner.detach(p, argv)
         typer.echo(f"run started in the background (pid {pid}); follow it: "
                    "tail -f .harness/runs/log.md ; stop it: harness stop")
         return
     cfg = runner.RunConfig(chosen, runner.parse_until(until), max_sessions, permission_mode,
-                           model, session_timeout * 60)
+                           model, session_timeout * 60, narrate=not quiet,
+                           ignore_quota=ignore_quota, run_usd_max=run_budget)
     try:
         code = runner.run(p, cfg)
     finally:
         runner.release_pid(p)
     raise typer.Exit(code)
+
+
+@app.command("watch")
+def watch_cmd() -> None:
+    """Follow the sessions of this project's run as they happen (Ctrl-C to quit)."""
+    p = proj.load()
+    with contextlib.suppress(KeyboardInterrupt):
+        watch.watch(runner.runs_dir(p))
+
+
+@app.command("dash")
+def dash_cmd() -> None:
+    """Compact task board: one line per task, then what waits on you."""
+    from harness import dash
+
+    typer.echo(dash.board(proj.load()))
+
+
+@app.command("statusline", hidden=True)
+def statusline_cmd() -> None:
+    """One-line summary (used by the tmux status bar)."""
+    try:
+        typer.echo(runner.statusline(proj.load()))
+    except SystemExit:
+        typer.echo("")
+
+
+@app.command("hook", hidden=True)
+def hook_cmd(event: Annotated[str, typer.Argument(help="post-tool-use | stop | session-start")]
+             ) -> None:
+    """Claude Code hook: reads the event's JSON on stdin (installed by `harness init`)."""
+    from harness import hooks
+
+    if event not in hooks.HANDLERS:
+        raise typer.BadParameter(f"one of {', '.join(hooks.HANDLERS)}")
+    out = hooks.main(event, sys.stdin.read())
+    if out:
+        typer.echo(out)
+
+
+@app.command("usage")
+def usage_cmd() -> None:
+    """Turns, API-equivalent cost, tokens and subscription quota of this project's sessions."""
+    from harness import usage
+
+    p = proj.load()
+    typer.echo(usage.report(runner.runs_dir(p)))
+    b = p.config.budget
+    typer.echo(f"budget: no new session above 5h {b.five_hour_max:.0%} / 7d "
+               f"{b.seven_day_max:.0%}, hard stop {b.hard_stop:.0%}, "
+               f"${b.session_usd_max:g}/session, ${b.run_usd_max:g}/run "
+               "(.harness/project.yaml, budget)")
 
 
 @app.command("stop")

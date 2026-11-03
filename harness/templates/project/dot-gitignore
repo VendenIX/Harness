@@ -2,6 +2,8 @@
 .harness/gates/
 .harness/work/
 .harness/runs/
+.harness/session/
+.harness/next.md
 docs/tasks/graph.yaml.lock
 # Obsidian: per-machine vault settings
 .obsidian/

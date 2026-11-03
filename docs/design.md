@@ -1,6 +1,11 @@
 # Harness: design
 
-Status: draft for owner review (2026-10-21). Nothing here is implemented yet.
+Status: design of intent, first written 2026-10-21. Partly implemented (2026-11-03): M1
+(scaffolding, task graph, memory), the hooks and per-task commits of M3, `harness upgrade` of
+M5, and a single-project unattended runner (`harness run`) that precedes `harnessd` (M4); see
+the table in section 15. What is implemented, and how, is specified in
+[`docs/technical.md`](technical.md); where the two disagree, that document and the code
+prevail.
 
 Harness is a personal orchestration layer around Claude Code. It turns the agentic setup
 proven in one of the owner's private personal repositories ("the origin project" below:
@@ -210,11 +215,37 @@ closing window) and always prefers a fresh session.
 
 | Hook | Behaviour |
 | --- | --- |
-| `SessionStart` | inject a short digest: window end time, leases held, pending owner answers, last handoff of the active objective |
-| `Stop` | in `--auto` mode, if the objective is open, ready tasks remain, the window is open and the task budget is not spent: block the stop with the reason "continue with the next ready task" (at most 3 consecutive blocks, then allow). Completion of an objective is accepted only after the `judge` role (fresh context) confirms its `success` criteria |
+| `SessionStart` | inject a short digest: window end time, leases held, pending owner answers, last handoff of the active objective; (implemented) after `/clear` or at startup, `.harness/next.md`; after a compaction, a request to wrap up |
+| `Stop` | (implemented, `harness hook stop`) once a session stopped for its length has written `.harness/next.md`: tell the owner to `/clear` and `/objective`, or inside `session.run_window` hand the objective over to `harness run --until <end> --detach`. It never pushes a session to continue: a fresh session does better than a long one (section 7.1). Completion of an objective is accepted only after the `judge` role (fresh context) confirms its `success` criteria |
 | `PostToolUse` | if `wind-down` exists: add context "window closing: finish or hand off the current task, then stop" |
+| `PostToolUse` (length) | (implemented) context size read from the transcript; past `session.soft_tokens`, at `harness task close`: start no new task; past `session.hard_tokens`: hand off now; then write `.harness/next.md` and stop |
 | `PreCompact` | write a restore packet (active task, handoff with provenance markers) to `.harness/restore.md` |
 | `PreToolUse` (Bash) | deny `git push`, `git merge` into `main`, `git reset --hard`, `git checkout -- …`, `git stash`, `rm -rf` outside `out/`; heavy-compute commands from `project.yaml` that do not go through `harness lease` get a denial that says how to rerun them |
+
+### 7.1 Session length (implemented)
+
+The owner often starts `claude` and lets the orchestrator drive `harness` itself; such a
+session used to run on until auto-compaction (about 967k tokens on 1M-context models). The
+state of the art agrees that a long context anchors the agent on its own history and that
+compaction does not fix it; that the trigger must be a fixed rule in code (models cannot
+measure their own context; plateau triggers often never fire); and that the state must live in
+files so the context is disposable. Hence:
+
+- `session.soft_tokens` (120k) and `session.hard_tokens` (200k) in `.harness/project.yaml`,
+  measured by the `PostToolUse` hook from the transcript (input + cache tokens of the last
+  main-thread call; the transcript lags by one model call, which does not matter at these
+  sizes). Soft speaks only after `harness task close`, so a session stops between tasks;
+- the session writes `.harness/next.md` (front matter `objective`, `status`; summary; next
+  prompt, or with `status: reached` a proposed next objective for the owner) and stops; the
+  `Stop` hook blocks once if a hard-limit session tries to stop without it;
+- a session cannot `/clear` itself: interactively the owner types `/clear` then `/objective`,
+  and `SessionStart` injects `next.md`; inside `session.run_window` (`"20:00-07:00"`) the `Stop`
+  hook starts `harness run --until <end> --detach` instead (not when `status` is `reached` or
+  `blocked`, nor when a run is already going); runner sessions carry `HARNESS_RUN=1` and are
+  left to the runner;
+- safety net: `CLAUDE_CODE_AUTO_COMPACT_WINDOW=300000` in the project's settings;
+- `harness init` / `upgrade` merge the hooks, env keys and permission rules into an existing
+  `.claude/settings.json` without touching what the project set.
 
 ## 8. Owner gates
 
@@ -498,14 +529,14 @@ Installed with `uv tool install -e .`; `harness install-daemon` writes the syste
 
 ## 15. Milestones
 
-| # | Content | Done when |
-| --- | --- | --- |
-| M1 | `harness task` (port of `tasks.py`, English, new fields), `harness mem` (schema, lint, digest), templates, `harness init` | `init` on an empty repo gives a project where `/objective` runs one task end to end, interactively |
-| M2 | `harness lease`, `harness status`, `harness grant`, `harness shell` (sandbox) | two projects running heavy commands never overlap on the GPU; 4 cores stay free; inside the sandbox other projects and ungranted paths are invisible and the conda base env is read-only |
-| M3 | hooks, git branch + commit per task, `harness review` | an interactive objective produces one commit per task on a branch and a readable digest |
-| M4 | `harnessd`, registry, windows, resume, wind-down | a night window runs a few tasks unattended, survives a killed session, stops cleanly at the end |
-| M5 | global vault, retro, lessons, `harness upgrade` | a lesson goes from `wip` to a template patch the owner can accept |
-| M6 | optional: migrate the owner's existing projects to Harness (owner's decision) | they run from Harness templates without losing their rules |
+| # | Content | Done when | State (2026-11-03) |
+| --- | --- | --- | --- |
+| M1 | `harness task` (port of `tasks.py`, English, new fields), `harness mem` (schema, lint, digest), templates, `harness init` | `init` on an empty repo gives a project where `/objective` runs one task end to end, interactively | done |
+| M2 | `harness lease`, `harness status`, `harness grant`, `harness shell` (sandbox) | two projects running heavy commands never overlap on the GPU; 4 cores stay free; inside the sandbox other projects and ungranted paths are invisible and the conda base env is read-only | not started |
+| M3 | hooks, git branch + commit per task, `harness review` | an interactive objective produces one commit per task on a branch and a readable digest | hooks and per-task commits done; `harness review` to do |
+| M4 | `harnessd`, registry, windows, resume, wind-down | a night window runs a few tasks unattended, survives a killed session, stops cleanly at the end | `harness run` (single project, no sandbox) done; `harnessd`, registry, windows to do |
+| M5 | global vault, retro, lessons, `harness upgrade` | a lesson goes from `wip` to a template patch the owner can accept | `harness upgrade` done; global vault, retro, lessons to do |
+| M6 | optional: migrate the owner's existing projects to Harness (owner's decision) | they run from Harness templates without losing their rules | not started |
 
 ## 16. Owner decisions (2026-10-21)
 
@@ -527,3 +558,55 @@ Installed with `uv tool install -e .`; `harness install-daemon` writes the syste
 - M4: exact list of Claude Code state paths the sandbox needs; whether a session started by
   `claude -p` inside `bwrap` can be resumed outside it.
 - Where the owner's datasets live (the path to grant), asked when the first grant is needed.
+
+## 18. Improvement levers (later)
+
+Ideas noted while Harness was in use; none is scheduled yet.
+
+### Binary files in task `context`
+
+`context:` entries that are not note ids are read as UTF-8 text, so an image there crashes
+`harness task context` (`UnicodeDecodeError`). Seen when the planner listed slide PNGs in
+63 tasks of a video project. Lever:
+
+- the brief lists a binary file by path only ("image: media/slide-01.png, open it with
+  Read"), since agents can look at images;
+- `harness task check` warns on a missing or binary context file, so the planner's proposal
+  fails the checks instead of the run;
+- a context file that does not exist yet is accepted when a dependency lists it in its
+  `files`. Today `check` rejects a plan whose later tasks reference docs created by its
+  pilot (seen: 120 "reference not found" errors for `motion/STYLE.md`);
+- the graph format section of `orchestration.md` says what `context:` may hold.
+
+### A less abstract live view
+
+The narration shows tool calls, which is precise but hard to follow when several
+subagents run. Lever:
+
+- one small pane per running subagent (tmux), or one line per subagent without tmux. The
+  stream-json events already carry `parent_tool_use_id`, which gives the grouping.
+- each pane shows a plain-language summary ("rendering slide 12; checking the duration with
+  ffprobe"), refreshed every minute or so by a small model (`claude -p --model haiku` or
+  `sonnet`) over that subagent's last events.
+- costs to weigh: each summary is a call on the same subscription quota. Summarize only
+  when new events came, cap the rate, and fall back to the raw narration.
+
+### Model choice per task
+
+Most work does not need the strongest model. Levers, from cheapest to adopt:
+
+1. `model:` per role in `.claude/agents/*.md`; some roles already use `sonnet`. Make it a
+   per-project setting (`roles: {worker: haiku, ...}`) written by `harness upgrade`.
+2. A `model` field on tasks: the planner picks it, the orchestrator passes it when it
+   starts the subagent.
+3. `harness run --model` for the orchestrator only, while subagents keep their role
+   model. Check how `CLAUDE_CODE_SUBAGENT_MODEL` ranks against frontmatter before relying
+   on it.
+4. Third-party routers, e.g. the open-source Claude Code Router proxy, or hosted
+   OpenAI-compatible routers that pick the provider per request. Not adopted:
+   - they leave the Claude subscription for per-token billing;
+   - they send the private repositories' code to more parties;
+   - some route to modified models with safety behaviour removed ("abliterated"), which
+     Harness must never use for unattended agents.
+
+   Revisit only for a public project, with an explicit owner decision.

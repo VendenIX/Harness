@@ -26,11 +26,45 @@ class GitConfig(_Model):
     # owner: agents never commit; per-task: `harness task close` commits each done task
     commit: Literal["owner", "per-task"] = "per-task"
     protected: list[str] = Field(default_factory=lambda: ["main", "master"])
+    # never: only the owner pushes; work-branch: `harness task close` pushes the work branch
+    # after each task commit (never a protected branch; agents themselves still cannot push)
+    push: Literal["never", "work-branch"] = "never"
+    remote: str = "origin"
     trailer: str = "Co-Authored-By: Claude <noreply@anthropic.com>"
 
 
 class ComputeConfig(_Model):
     free_cpus: int = Field(default=4, ge=0)      # cores never used by validation commands
+
+
+class BudgetConfig(_Model):
+    """Limits of unattended runs. Quota thresholds are fractions of the subscription windows
+    Claude Code reports (`rate_limit_event`); dollar amounts are Claude Code's API-equivalent
+    cost (`total_cost_usd`), a proxy for tokens."""
+    five_hour_max: float = Field(default=0.80, gt=0, le=1)   # no new session above this
+    seven_day_max: float = Field(default=0.85, gt=0, le=1)
+    hard_stop: float = Field(default=0.95, gt=0, le=1)       # kill the session above this
+    session_usd_max: float = Field(default=8.0, gt=0)        # claude -p --max-budget-usd
+    run_usd_max: float = Field(default=30.0, gt=0)           # whole `harness run`
+    min_minutes_left: int = Field(default=20, ge=0)          # no session in a shorter rest
+
+
+class SessionConfig(_Model):
+    """Length of an orchestrator session, measured by the hooks from its transcript (the model
+    cannot estimate its own context). Past `soft_tokens` it stops at the next task close; past
+    `hard_tokens` it hands its current task off and stops. It then writes `.harness/next.md`
+    (summary, next prompt), which a new session reads (`/clear`, then `/objective`)."""
+    soft_tokens: int = Field(default=120_000, ge=10_000)
+    hard_tokens: int = Field(default=200_000, ge=10_000)
+    # "HH:MM-HH:MM": inside this window, an interactive session that stopped for its length
+    # hands the objective over to `harness run --until <end> --detach` instead of waiting
+    run_window: str = Field(default="", pattern=r"^(\d{1,2}:\d{2}-\d{1,2}:\d{2})?$")
+
+
+class TmuxConfig(_Model):
+    # command of the lower right pane of `harness run --tmux` (default: the live diff);
+    # e.g. a dev server, or the tail of a metrics file
+    side_pane: str = ""
 
 
 class ProjectConfig(_Model):
@@ -45,6 +79,9 @@ class ProjectConfig(_Model):
     max_parallel: int = Field(2, ge=1, le=8)
     git: GitConfig = Field(default_factory=GitConfig)
     compute: ComputeConfig = Field(default_factory=ComputeConfig)
+    budget: BudgetConfig = Field(default_factory=BudgetConfig)
+    session: SessionConfig = Field(default_factory=SessionConfig)
+    tmux: TmuxConfig = Field(default_factory=TmuxConfig)
 
 
 @dataclass(frozen=True)

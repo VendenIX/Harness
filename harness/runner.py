@@ -9,6 +9,7 @@ that changes nothing twice in a row stops the run (no endless loop).
 
 from __future__ import annotations
 
+import dataclasses
 import datetime as dt
 import hashlib
 import json
@@ -20,9 +21,11 @@ import time
 from dataclasses import dataclass
 from pathlib import Path
 
+from harness import usage
 from harness.project import Project
 from harness.tasks import graph as g
 from harness.tasks.model import Graph
+from harness.watch import Narrator
 
 PERMISSION_MODES = ("auto", "acceptEdits", "bypassPermissions")
 
@@ -35,6 +38,9 @@ class RunConfig:
     permission_mode: str
     model: str | None
     session_timeout_s: int
+    narrate: bool = True
+    ignore_quota: bool = False          # no quota threshold: run until Claude Code refuses
+    run_usd_max: float | None = None    # overrides budget.run_usd_max for this run
 
 
 def runs_dir(project: Project) -> Path:
@@ -116,25 +122,41 @@ def prompt(cfg: RunConfig, session: int) -> str:
 
 
 def run_session(project: Project, cfg: RunConfig, session: int) -> dict[str, object]:
-    """One fresh `claude -p` session; returns its final `result` event (or an error)."""
-    d = runs_dir(project)
-    d.mkdir(parents=True, exist_ok=True)
-    stamp = dt.datetime.now().strftime("%Y%m%d-%H%M%S")
-    transcript = d / f"{stamp}-s{session}.jsonl"
-    argv = ["claude", "-p", prompt(cfg, session), "--output-format", "stream-json",
-            "--verbose", "--permission-mode", cfg.permission_mode,
-            "--name", f"harness:{project.config.name}:{session}"]
-    if cfg.model:
-        argv += ["--model", cfg.model]
+    """One fresh `/objective --auto` session of a run."""
     timeout = cfg.session_timeout_s
     if cfg.until:
         left = int((cfg.until - dt.datetime.now()).total_seconds()) + 15 * 60   # grace
         timeout = max(60, min(timeout, left))
+    return claude_session(project, prompt(cfg, session), f"s{session}",
+                          cfg.permission_mode, cfg.model, timeout, cfg.narrate)
+
+
+def claude_session(project: Project, text: str, label: str, permission_mode: str,
+                   model: str | None, timeout_s: int, narrate: bool = True) -> dict[str, object]:
+    """One fresh `claude -p` session, narrated live, its transcript in .harness/runs/; returns
+    its final `result` event (or an error) with the last subscription quota seen. Claude Code
+    stops the session itself at the per-session budget (`--max-budget-usd`); the runner kills
+    it above the hard quota threshold."""
+    budget = project.config.budget
+    d = runs_dir(project)
+    d.mkdir(parents=True, exist_ok=True)
+    stamp = dt.datetime.now().strftime("%Y%m%d-%H%M%S")
+    transcript = d / f"{stamp}-{label}.jsonl"
+    argv = ["claude", "-p", text, "--output-format", "stream-json",
+            "--verbose", "--permission-mode", permission_mode,
+            "--name", f"harness:{project.config.name}:{label}",
+            "--max-budget-usd", f"{budget.session_usd_max:g}"]
+    if model:
+        argv += ["--model", model]
+    narrator = Narrator(root=str(project.root)) if narrate else None
     result: dict[str, object] = {"subtype": "no_result", "is_error": True}
+    quota: usage.Quota | None = None
     with transcript.open("w", encoding="utf-8") as out:
+        # HARNESS_RUN: the project's hooks know the runner starts the next session itself
         proc = subprocess.Popen(argv, cwd=project.root, stdout=subprocess.PIPE,
-                                stderr=subprocess.STDOUT, text=True)
-        deadline = time.monotonic() + timeout
+                                stderr=subprocess.STDOUT, text=True,
+                                env={**os.environ, "HARNESS_RUN": "1"})
+        deadline = time.monotonic() + timeout_s
         assert proc.stdout is not None
         for line in proc.stdout:
             out.write(line)
@@ -143,6 +165,16 @@ def run_session(project: Project, cfg: RunConfig, session: int) -> dict[str, obj
                 event = json.loads(line)
             except json.JSONDecodeError:
                 continue
+            if narrator is not None:
+                for shown in narrator.lines(event):
+                    print(shown, flush=True)
+            if event.get("type") == "rate_limit_event" and (q := usage.Quota.from_event(event)):
+                quota = q
+                usage.save_quota(q)
+                if q.over(budget.hard_stop, budget.hard_stop):
+                    proc.terminate()
+                    result = {"subtype": "quota_hard_stop", "is_error": True}
+                    break
             if event.get("type") == "result":
                 result = event
             if time.monotonic() > deadline:
@@ -151,37 +183,82 @@ def run_session(project: Project, cfg: RunConfig, session: int) -> dict[str, obj
                 break
         proc.wait()
     result["transcript"] = project.rel(transcript)
+    result["quota"] = quota
     return result
 
 
+def with_overrides(project: Project, cfg: RunConfig) -> Project:
+    """The project with this run's budget overrides applied (not written to disk)."""
+    update: dict[str, float] = {}
+    if cfg.ignore_quota:
+        # utilization never exceeds 1.0: these thresholds are never reached
+        update |= {"five_hour_max": 1.01, "seven_day_max": 1.01, "hard_stop": 1.01}
+    if cfg.run_usd_max is not None:
+        update["run_usd_max"] = cfg.run_usd_max
+    if not update:
+        return project
+    budget = project.config.budget.model_copy(update=update)
+    return dataclasses.replace(project, config=project.config.model_copy(update={"budget": budget}))
+
+
 def run(project: Project, cfg: RunConfig) -> int:
+    project = with_overrides(project, cfg)
+    budget = project.config.budget
     branch = ensure_branch(project)
     _log(project, f"run start: objective {cfg.objective}, branch {branch}, "
                   f"until {cfg.until or '-'}, at most {cfg.max_sessions} sessions, "
-                  f"permission mode {cfg.permission_mode}")
-    idle = 0
+                  f"permission mode {cfg.permission_mode}; budget: "
+                  + ("quota limits ignored (until Claude Code refuses), " if cfg.ignore_quota
+                     else f"no new session above 5h {budget.five_hour_max:.0%} / 7d "
+                          f"{budget.seven_day_max:.0%}, ")
+                  + f"${budget.session_usd_max:g}/session, ${budget.run_usd_max:g}/run")
+    idle, spent = 0, 0.0
+    quota = usage.load_quota()
     for session in range(1, cfg.max_sessions + 1):
         if cfg.until and dt.datetime.now() >= cfg.until:
             _log(project, "stop: window over")
             return 0
+        if cfg.until and cfg.until - dt.datetime.now() < dt.timedelta(
+                minutes=budget.min_minutes_left):
+            _log(project, f"stop: less than {budget.min_minutes_left} min left in the window, "
+                          "too short for a task")
+            return 0
+        if quota and (over := quota.over(budget.five_hour_max, budget.seven_day_max)):
+            _log(project, f"stop: subscription quota: {over}; {quota.text()}")
+            return 2
+        if spent >= budget.run_usd_max:
+            _log(project, f"stop: run budget spent (${spent:.2f} of ${budget.run_usd_max:g})")
+            return 2
         graph = g.load_graph(project)
         if (reason := why_stop(graph, cfg.objective)) is not None:
             _log(project, f"stop: {reason}")
             return 0
         before = progress_mark(project)
         head_before = _git(project.root, "rev-parse", "--short", "HEAD")
-        _log(project, f"session {session}: start")
+        _log(project, f"session {session}: start" + (f" ({quota.text()})" if quota else ""))
         result = run_session(project, cfg, session)
         commits = _git(project.root, "log", "--oneline", f"{head_before}..HEAD")
         cost = result.get("total_cost_usd")
+        if isinstance(cost, int | float):
+            spent += cost
+        tokens = usage.Tokens.from_model_usage(
+            result.get("modelUsage") if isinstance(result.get("modelUsage"), dict)
+            else {})  # type: ignore[arg-type]
+        q = result.get("quota")
+        quota = q if isinstance(q, usage.Quota) else quota
         _log(project, f"session {session}: {result.get('subtype')}"
                       f"{' (error)' if result.get('is_error') else ''}, "
                       f"{result.get('num_turns', '?')} turns"
                       f"{f', ${cost:.2f}' if isinstance(cost, int | float) else ''}, "
-                      f"{len(commits.splitlines())} commit(s); {result['transcript']}")
+                      f"{tokens.text()}, {len(commits.splitlines())} commit(s)"
+                      f"{'; ' + quota.text() if quota else ''}; {result['transcript']}")
         for c in commits.splitlines():
             _log(project, f"  commit {c}")
         text = str(result.get("result", "")).lower()
+        if result.get("subtype") == "quota_hard_stop":
+            _log(project, f"stop: hard quota threshold {budget.hard_stop:.0%} reached during "
+                          "the session (its uncommitted work stays in the tree)")
+            return 2
         if result.get("is_error") and ("usage limit" in text or "rate limit" in text):
             _log(project, "stop: usage limit reached")
             return 2
@@ -243,3 +320,73 @@ def stop(project: Project) -> str:
     pid_file.unlink()
     return f"stopped run {pid} (the current session is killed; its work stays in the tree)"
 
+
+
+def tmux(project: Project, argv: list[str], plain: bool = False) -> str:
+    """Open a tmux session for a run: the narrated run on the left; on the right the task
+    board (top) and the live diff or the project's own side pane (bottom); a one-line summary
+    in the status bar. Everything but the run reads local files: no tokens."""
+    import shlex
+    import shutil
+
+    if not shutil.which("tmux"):
+        raise SystemExit("tmux is not installed")
+    name = f"harness-{project.config.name}"
+    if subprocess.run(["tmux", "has-session", "-t", name], capture_output=True,
+                      check=False).returncode == 0:
+        raise SystemExit(f"tmux session {name} exists: tmux attach -t {name}")
+    harness = shlex.quote(shutil.which("harness") or "harness")
+    root = str(project.root)
+    run_cmd = (f"{harness} {shlex.join(argv)}; echo; "
+               "echo '[run finished: press enter to close]'; read")
+    line = f"cd {shlex.quote(root)} && {harness} statusline"
+    side = project.config.tmux.side_pane or (
+        "watch -c -t -n 5 'git -c color.ui=always diff --stat=45 HEAD; "
+        "git status --short | grep \"^??\" | head -8'")
+    steps = [
+        ["new-session", "-d", "-s", name, "-c", root, "-x", "200", "-y", "50", run_cmd],
+        ["set-option", "-t", name, "status-interval", "5"],
+        ["set-option", "-t", name, "status-left", f" {project.config.name} "],
+        ["set-option", "-t", name, "status-left-length", "30"],
+        ["set-option", "-t", name, "status-right", f"#({line}) "],
+        ["set-option", "-t", name, "status-right-length", "160"],
+        ["set-option", "-t", name, "mouse", "on"],
+    ]
+    if not plain:
+        steps += [
+            ["split-window", "-h", "-d", "-t", f"{name}:0", "-c", root, "-l", "46",
+             f"watch -t -n 5 {harness} dash"],
+            ["split-window", "-v", "-d", "-t", f"{name}:0.1", "-c", root, "-l", "40%", side],
+        ]
+    for step in steps:
+        subprocess.run(["tmux", *step], check=True)
+    return name
+
+
+def statusline(project: Project) -> str:
+    """One line: objective progress, running tasks, quota, last commit."""
+    graph = g.load_graph(project)
+    parts: list[str] = []
+    for o in graph.objectives:
+        if o.status != "active":
+            continue
+        tasks = [t for t in graph.tasks if t.objective == o.id]
+        done = sum(t.status == "done" for t in tasks)
+        running = [t.id for t in tasks if t.status in ("in_progress", "review")]
+        waiting = sum(t.status == "blocked" for t in tasks)
+        text = f"{o.id} {done}/{len(tasks)}"
+        if running:
+            text += " ▶ " + ",".join(running)
+        if waiting:
+            text += f" · {waiting} blocked"
+        parts.append(text)
+    owner = [t for t in graph.tasks if t.owner_gate and not t.owner_gate.answer]
+    if owner:
+        parts.append(f"⚑ {len(owner)} for you")
+    quota = usage.load_quota()
+    if quota:
+        parts.append(quota.text().replace("quota ", ""))
+    last = _git(project.root, "log", "-1", "--format=%h %s")
+    if last:
+        parts.append(last[:50])
+    return " | ".join(parts) or "no active objective"

@@ -233,6 +233,7 @@ def close(project: Project, task_id: str, status: str, *, results: str = "", han
         task = gr.task(task_id)
         task.status = status  # type: ignore[assignment]
         task.closure = closure
+        task.closed = dt.datetime.now().replace(microsecond=0)
         if results:
             task.results = results
         if handoff:
@@ -270,7 +271,9 @@ def start(project: Project, task_id: str) -> str:
         raise SystemExit(f"{task_id}: dependencies not produced yet: {', '.join(missing)}")
 
     def change(gr: Graph) -> None:
-        gr.task(task_id).status = "in_progress"
+        task = gr.task(task_id)
+        task.status = "in_progress"
+        task.started = task.started or dt.datetime.now().replace(microsecond=0)
 
     update(project.graph, change)
     return f"{task_id}: in_progress"
@@ -372,4 +375,23 @@ def _commit(project: Project, t: Task) -> str:
     if done.returncode != 0:
         return f"{t.id}: {label}, NOT committed: {done.stderr.strip() or done.stdout.strip()}"
     sha = _git(root, "rev-parse", "--short", "HEAD").stdout.strip()
-    return f"{t.id}: {label}, committed {sha} on {branch}"
+    message = f"{t.id}: {label}, committed {sha} on {branch}"
+    if project.config.git.push == "work-branch":
+        message += "; " + push_work_branch(project, branch)
+    return message
+
+
+def push_work_branch(project: Project, branch: str) -> str:
+    """Push the work branch (with its upstream). A failure is reported, never fatal: the
+    commit stays local and the next close pushes it."""
+    git = project.config.git
+    if branch in git.protected or branch == "HEAD":
+        return f"not pushed: {branch} is protected"
+    try:
+        done = subprocess.run(["git", "push", "-q", "-u", git.remote, branch], cwd=project.root,
+                              capture_output=True, text=True, timeout=120, check=False)
+    except subprocess.TimeoutExpired:
+        return "push timed out (commit kept locally)"
+    if done.returncode != 0:
+        return f"push failed (commit kept locally): {done.stderr.strip().splitlines()[-1:]}"
+    return f"pushed to {git.remote}/{branch}"

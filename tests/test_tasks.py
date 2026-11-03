@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -200,3 +201,38 @@ def test_attempt_and_start_rules(project: proj.Project) -> None:
     ops.start(project, "a")                          # a failed task can be retried
     with pytest.raises(SystemExit, match="outcome is"):
         ops.record_attempt(project, "a", "success", "no")
+
+
+def test_close_pushes_work_branch_when_enabled(project: proj.Project, tmp_path: Path) -> None:
+    remote = tmp_path / "remote.git"
+    git(tmp_path, "init", "-q", "--bare", str(remote))
+    git(project.root, "remote", "add", "origin", str(remote))
+    config = project.root / ".harness" / "project.yaml"
+    config.write_text(config.read_text().replace("push: never", "push: work-branch"))
+    p = proj.load(project.root)
+    write_graph(p, [task("a", files=["src/a.py"], validation=["true"])])
+    (p.root / "src").mkdir()
+    (p.root / "src" / "a.py").write_text("x = 1\n", encoding="utf-8")
+    git(p.root, "add", ".harness/project.yaml")
+    git(p.root, "commit", "-q", "-m", "push on")
+    ops.verify(load(p.graph), p, "a")
+    message = ops.close(p, "a", "done", results="r")
+    assert "pushed to origin/harness/demo/2026-10-21" in message, message
+    assert git(remote, "log", "-1", "--format=%s", "harness/demo/2026-10-21").strip() == \
+        "a: title a"
+    assert git(remote, "branch", "--list", "main").strip() == ""      # main never pushed
+
+
+def test_dash_board_and_owner_flag(project: proj.Project) -> None:
+    from harness import dash, runner
+
+    write_graph(project, [task("a"), task("b", depends_on=["a"]), task("c", files=["c"])])
+    ops.start(project, "a")
+    ops.close(project, "c", "blocked", blocked_on="owner", question="Which image?")
+    text = dash.board(project, width=46)
+    assert "o1  0/3 done" in text
+    assert " ▶ a" in text and "implem" in text and "0m" in text
+    assert " · b" in text and "← a" in text
+    assert " ⚑ c" in text and "⚑ 1 question(s) for you" in text
+    assert "harness task answer c" in text
+    assert "⚑ 1 for you" in runner.statusline(project)

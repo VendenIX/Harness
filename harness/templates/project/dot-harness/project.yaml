@@ -8,5 +8,20 @@ max_parallel: 2
 git:
   commit: per-task          # owner: agents never commit; per-task: `harness task close` commits
   protected: [main, master]
+  push: never               # never | work-branch: push the work branch after each task commit
 compute:
   free_cpus: 4              # never used by validation gates
+budget:                     # unattended runs (`harness run`); see `harness usage`
+  five_hour_max: 0.80       # no new session once the 5-hour subscription window is 80% used
+  seven_day_max: 0.85       # same for the 7-day window
+  hard_stop: 0.95           # stop the running session above this
+  session_usd_max: 8        # per session, API-equivalent dollars (claude --max-budget-usd)
+  run_usd_max: 30           # per `harness run`
+  min_minutes_left: 20      # no new session when less is left before --until
+session:                    # length of an orchestrator session, measured by the hooks
+  soft_tokens: 120000       # past this context size: stop at the next task close
+  hard_tokens: 200000       # past this: hand off the current task and stop
+  run_window: ""            # "20:00-07:00": inside it, a session stopped for its length hands
+                            # the objective over to `harness run --until 07:00` by itself
+tmux:
+  side_pane: ""             # lower right pane of `harness run --tmux`; empty: the live diff

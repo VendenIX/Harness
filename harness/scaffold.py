@@ -10,11 +10,13 @@ from __future__ import annotations
 
 import datetime as dt
 import difflib
+import json
 import os
 import re
 from dataclasses import dataclass, field
 from importlib import resources
 from pathlib import Path
+from typing import Any
 
 import yaml
 
@@ -25,6 +27,7 @@ BLOCK = re.compile(
     r"(?P<body>.*?)"
     r"(?P<end><!-- harness:managed end (?P=name) -->)", re.S)
 MERGE_LINES = {".gitignore"}      # files completed line by line instead of created whole
+MERGE_JSON = {".claude/settings.json"}   # Harness hooks and env keys added, the rest kept
 
 PROFILES: dict[str, dict[str, str]] = {
     "generic": {"commands": "# project commands: to be written"},
@@ -73,6 +76,44 @@ def _values(root: Path, name: str, profile: str, path_prepend: list[str]) -> dic
             "path_prepend": yaml.safe_dump(path_prepend, default_flow_style=True).strip()}
 
 
+def merge_settings(current: dict[str, Any], wanted: dict[str, Any]) -> dict[str, Any]:
+    """`current` with the env keys, permission rules and hook commands of `wanted` it lacks;
+    everything else, and every value the project set, stays the project's."""
+    out: dict[str, Any] = json.loads(json.dumps(current))
+    perms = out.setdefault("permissions", {})
+    for kind, rules in (wanted.get("permissions") or {}).items():
+        have_rules = perms.setdefault(kind, [])
+        have_rules += [r for r in rules if r not in have_rules]
+    if not perms:
+        del out["permissions"]
+    env = out.setdefault("env", {})
+    for key, value in (wanted.get("env") or {}).items():
+        env.setdefault(key, value)
+    if not env:
+        del out["env"]
+    hooks = out.setdefault("hooks", {})
+    for event, groups in (wanted.get("hooks") or {}).items():
+        have = hooks.setdefault(event, [])
+        commands = {h.get("command") for grp in have for h in grp.get("hooks", [])}
+        for grp in groups:
+            if not any(h.get("command") in commands for h in grp.get("hooks", [])):
+                have.append(grp)
+    if not hooks:
+        del out["hooks"]
+    return out
+
+
+def _merged_json(dest: Path, text: str) -> str | None:
+    """New text of an existing settings file, or None when it already has everything (or is
+    not valid JSON: then it is left to the owner)."""
+    try:
+        current = json.loads(dest.read_text(encoding="utf-8"))
+    except json.JSONDecodeError:
+        return None
+    merged = merge_settings(current, json.loads(text))
+    return None if merged == current else json.dumps(merged, indent=2) + "\n"
+
+
 def init(root: Path, name: str | None = None, profile: str = "generic",
          path_prepend: list[str] | None = None) -> Report:
     root = root.resolve()
@@ -88,6 +129,13 @@ def init(root: Path, name: str | None = None, profile: str = "generic",
                 sep = "" if not have or have[-1] == "" else "\n"
                 dest.write_text(dest.read_text(encoding="utf-8") + sep + "\n".join(missing)
                                 + "\n", encoding="utf-8")
+                report.updated.append(str(rel))
+            else:
+                report.kept.append(str(rel))
+            continue
+        if str(rel) in MERGE_JSON and dest.is_file():
+            if (merged := _merged_json(dest, text)) is not None:
+                dest.write_text(merged, encoding="utf-8")
                 report.updated.append(str(rel))
             else:
                 report.kept.append(str(rel))
@@ -134,6 +182,16 @@ def upgrade(root: Path, apply: bool = False) -> Report:
                     sep = "" if not lines or lines[-1] == "" else "\n"
                     dest.write_text(dest.read_text(encoding="utf-8") + sep + "\n".join(missing)
                                     + "\n", encoding="utf-8")
+            continue
+        if str(rel) in MERGE_JSON and dest.is_file():
+            if (merged := _merged_json(dest, text)) is not None:
+                current = dest.read_text(encoding="utf-8")
+                report.updated.append(str(rel))
+                report.diffs.append("".join(difflib.unified_diff(
+                    current.splitlines(keepends=True), merged.splitlines(keepends=True),
+                    f"a/{rel}", f"b/{rel}")))
+                if apply:
+                    dest.write_text(merged, encoding="utf-8")
             continue
         if not dest.exists():
             if str(rel) not in MERGE_LINES:
