@@ -81,6 +81,9 @@ class ProjectConfig(_Model):
         default_factory=lambda: ["implementer", "researcher", "experimenter"])
     path_prepend: list[str] = Field(default_factory=list)   # e.g. a conda env's bin/
     max_parallel: int = Field(2, ge=1, le=8)
+    # D-015: unattended sessions run inside the bwrap wall (harness/sandbox.py) only when set;
+    # off, `harness run` starts `claude -p` as a plain child with the owner's login
+    sandbox: bool = False
     git: GitConfig = Field(default_factory=GitConfig)
     compute: ComputeConfig = Field(default_factory=ComputeConfig)
     budget: BudgetConfig = Field(default_factory=BudgetConfig)

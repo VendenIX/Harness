@@ -3,6 +3,7 @@ from __future__ import annotations
 import datetime as dt
 import json
 import os
+import shutil
 import stat
 from pathlib import Path
 from typing import Any
@@ -11,9 +12,32 @@ import pytest
 import yaml
 
 from harness import project as proj
-from harness import runner
+from harness import runner, sandbox
 from harness.tasks.model import load
 from tests.conftest import git
+
+
+@pytest.fixture(autouse=True)
+def _wall(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A fake token; walled sessions (`walled`) run in the real bwrap wall without the
+    systemd scope."""
+    token = tmp_path / "harness-home" / "secrets" / "claude-oauth-token"
+    token.parent.mkdir(parents=True, exist_ok=True)
+    token.write_text("test-token\n")
+    monkeypatch.setattr(sandbox, "scope_prefix", lambda cpus: [])
+    if not shutil.which("bwrap"):
+        monkeypatch.setattr(sandbox, "require_tools", lambda: None)
+        monkeypatch.setattr(sandbox.Wall, "argv", lambda self, inner, fd=None: inner)
+
+
+def walled(p: proj.Project) -> proj.Project:
+    """The project with `sandbox: true` in its configuration (D-015)."""
+    config = p.root / ".harness" / "project.yaml"
+    config.write_text(config.read_text() + "sandbox: true\n")
+    return proj.load(p.root)
+
+
+needs_bwrap = pytest.mark.skipif(shutil.which("bwrap") is None, reason="bwrap not installed")
 
 
 def graph(p: proj.Project, tasks: list[dict[str, Any]], status: str = "active") -> None:
@@ -81,8 +105,11 @@ def test_run_stops_after_two_idle_sessions(project: proj.Project, tmp_path: Path
     assert "3 turns, $0.50, 0 out, 0 in, 0 cache read, 0 commit(s)" in log
 
 
+@pytest.mark.parametrize("wall", [False, pytest.param(True, marks=needs_bwrap)])
 def test_run_continues_while_sessions_make_progress(project: proj.Project, tmp_path: Path,
-                                                    monkeypatch: pytest.MonkeyPatch) -> None:
+                                                    monkeypatch: pytest.MonkeyPatch,
+                                                    wall: bool) -> None:
+    project = walled(project) if wall else project
     graph(project, [t("a")])
     git(project.root, "add", "-A")
     git(project.root, "commit", "-q", "-m", "graph")
@@ -194,3 +221,176 @@ def test_ignore_quota_runs_past_thresholds(project: proj.Project, tmp_path: Path
     log = (runner.runs_dir(project) / "log.md").read_text()
     assert log.count(": start") == 3 and "quota limits ignored" in log and "$100/run" in log
     assert "stop: 3 sessions done" in log
+
+
+REAL_SCOPE = sandbox.scope_prefix
+
+
+def test_every_session_starts_in_the_cpu_scope_and_the_wall(
+        project: proj.Project, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    graph(project, [t("a")])
+    fake_claude(tmp_path / "bin", "true\n")
+    monkeypatch.setenv("PATH", f"{tmp_path / 'bin'}{os.pathsep}{os.environ['PATH']}")
+    monkeypatch.setattr(sandbox, "scope_prefix", REAL_SCOPE)
+    monkeypatch.setattr(sandbox, "require_tools", lambda: None)
+    started: list[tuple[list[str], tuple[int, ...]]] = []
+
+    class Proc:
+        pid = 0
+        stdout = iter(['{"type":"result","subtype":"success","is_error":false,'
+                       '"num_turns":1,"session_id":"abc-123"}\n'])
+
+        def wait(self) -> int:
+            return 0
+
+        def poll(self) -> int:
+            return 0
+
+    def popen(argv: list[str], pass_fds: tuple[int, ...] = (), **kw: Any) -> Proc:
+        started.append((argv, pass_fds))
+        return Proc()
+
+    fake = type(sandbox.subprocess)("subprocess")
+    fake.__dict__.update(vars(sandbox.subprocess))
+    fake.Popen = popen  # type: ignore[attr-defined]
+    monkeypatch.setattr(sandbox, "subprocess", fake)
+    project = walled(project)
+    assert runner.run(project, runner.RunConfig("o1", None, 2, "auto", None, 60)) == 1
+    assert len(started) == 2
+    for argv, fds in started:
+        assert argv[:5] == ["systemd-run", "--user", "--scope", "--quiet", "-p"]
+        assert argv[5].startswith("CPUQuota=") and argv[5].endswith("00%")
+        b = argv[argv.index("bwrap"):]
+        for flag in ("--clearenv", "--unshare-all", "--share-net", "--die-with-parent",
+                     "--new-session"):
+            assert flag in b
+        assert b[b.index("--args") + 1] == str(fds[0]) and "test-token" not in argv
+        claude = argv.index("-p", argv.index("--chdir")) - 1       # after the wall
+        assert argv[claude] == str(tmp_path / "bin" / "claude")
+        assert argv[claude - 3].endswith("taskset") and argv[claude - 2] == "-c"
+        assert {"--strict-mcp-config", "--settings", "-p"} <= set(argv[claude:])
+    log = (runner.runs_dir(project) / "log.md").read_text()
+    assert "claude --resume abc-123" in log and "CLAUDE_CONFIG_DIR=" in log
+
+
+def test_run_without_token_stops_before_any_session(project: proj.Project,
+                                                    tmp_path: Path) -> None:
+    graph(project, [t("a")])
+    (tmp_path / "harness-home" / "secrets" / "claude-oauth-token").unlink()
+    with pytest.raises(SystemExit, match="no token for unattended sessions"):
+        runner.run(walled(project), runner.RunConfig("o1", None, 2, "auto", None, 60))
+    assert not (project.root / ".harness" / "sessions").exists()
+
+
+@needs_bwrap
+def test_session_killed_by_the_runner_leaves_no_placeholder(
+        project: proj.Project, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    project = walled(project)
+    git(project.root, "commit", "-qam", "sandbox on")
+    status = git(project.root, "status", "--porcelain")
+    fake_claude(tmp_path / "bin", "echo '{}'; sleep 1.5; echo '{}'; sleep 4243\n")
+    monkeypatch.setenv("PATH", f"{tmp_path / 'bin'}{os.pathsep}{os.environ['PATH']}")
+    result = runner.claude_session(project, "x", "k", "auto", None, timeout_s=1,
+                                   narrate=False)
+    assert result["subtype"] == "timeout"
+    assert not (project.root / ".mcp.json").exists() and not (project.root / "HEAD").exists()
+    assert not list((project.root / ".harness" / "sessions").glob("*.wall.json"))
+    assert git(project.root, "status", "--porcelain") == status
+    import subprocess
+    assert subprocess.run(["pgrep", "-f", "sleep 4243"], capture_output=True,
+                          check=False).returncode == 1
+
+
+def test_default_session_is_a_plain_claude_child(project: proj.Project, tmp_path: Path,
+                                                 monkeypatch: pytest.MonkeyPatch) -> None:
+    """D-015: without `sandbox: true`, no wall, no token: the session as before."""
+    assert project.config.sandbox is False
+    (tmp_path / "harness-home" / "secrets" / "claude-oauth-token").unlink()
+    graph(project, [t("a")])
+    out = tmp_path / "seen"
+    fake_claude(tmp_path / "bin", f'echo "$0 $*" > {out}.argv; env > {out}.env; '
+                "echo '{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false}'\n")
+    monkeypatch.setenv("PATH", f"{tmp_path / 'bin'}{os.pathsep}{os.environ['PATH']}")
+    monkeypatch.setenv("OWNER_ONLY_VAR", "kept")
+    started: list[list[str]] = []
+    real = runner.subprocess.Popen
+
+    def popen(argv: list[str], *a: Any, **kw: Any) -> Any:
+        if argv and "claude" in argv[0]:
+            started.append(argv)
+        return real(argv, *a, **kw)
+
+    monkeypatch.setattr(runner.subprocess, "Popen", popen)
+    runner.run(project, runner.RunConfig("o1", None, 1, "auto", None, 60))
+    assert started and started[0][:2] == ["claude", "-p"]
+    assert "--strict-mcp-config" not in started[0] and "bwrap" not in started[0]
+    env = (tmp_path / "seen.env").read_text()
+    assert "HARNESS_RUN=1" in env and "OWNER_ONLY_VAR=kept" in env
+    assert "CLAUDE_CONFIG_DIR=" not in env.replace("CLAUDE_CONFIG_DIR=" + os.environ.get(
+        "CLAUDE_CONFIG_DIR", "\0"), "")
+    assert not (project.root / ".harness" / "sessions").exists()
+    assert "resume:" not in (runner.runs_dir(project) / "log.md").read_text()
+
+
+def test_default_session_installs_no_signal_handler(project: proj.Project, tmp_path: Path,
+                                                    monkeypatch: pytest.MonkeyPatch) -> None:
+    """D-015: `sandbox: false` is exactly the previous path: no SIGTERM handler, no wall."""
+    import signal
+
+    fake_claude(tmp_path / "bin", "kill -0 $PPID; echo '{\"type\":\"result\","
+                "\"subtype\":\"success\",\"is_error\":false}'\n")
+    monkeypatch.setenv("PATH", f"{tmp_path / 'bin'}{os.pathsep}{os.environ['PATH']}")
+    calls: list[str] = []
+
+    def forbidden(*a: Any, **kw: Any) -> Any:
+        calls.append("called")
+        raise AssertionError("not on the default path")
+
+    for name in ("open_session", "sweep", "require_tools", "read_token"):
+        monkeypatch.setattr(sandbox, name, forbidden)
+    monkeypatch.setattr(runner, "_exit_on_sigterm", forbidden)
+    seen: list[Any] = []
+    real = signal.signal
+
+    def spy(signum: int, handler: Any) -> Any:
+        seen.append((signum, handler))
+        return real(signum, handler)
+
+    monkeypatch.setattr(runner.signal, "signal", spy)
+    before = signal.getsignal(signal.SIGTERM)
+    result = runner.claude_session(project, "x", "d", "auto", None, timeout_s=30,
+                                   narrate=False)
+    assert result["subtype"] == "success" and "resume" not in result
+    assert calls == [] and seen == [] and signal.getsignal(signal.SIGTERM) is before
+
+
+@needs_bwrap
+def test_sigterm_during_wall_cleanup_is_held_until_it_ends(
+        project: proj.Project, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import signal
+
+    project = walled(project)
+    git(project.root, "commit", "-qam", "sandbox on")
+    fake_claude(tmp_path / "bin", "echo '{\"type\":\"result\",\"subtype\":\"success\","
+                "\"is_error\":false}'\n")
+    monkeypatch.setenv("PATH", f"{tmp_path / 'bin'}{os.pathsep}{os.environ['PATH']}")
+    real_close = sandbox.Session.close
+    order: list[str] = []
+
+    def close(self: sandbox.Session) -> list[Path]:
+        os.kill(os.getpid(), signal.SIGTERM)      # `harness stop` again, mid-cleanup
+        order.append("signal sent")
+        left = real_close(self)
+        order.append("closed")
+        return left
+
+    monkeypatch.setattr(sandbox.Session, "close", close)
+    previous = signal.signal(signal.SIGTERM, lambda signum, frame: order.append("delivered"))
+    try:
+        runner.claude_session(project, "x", "c", "auto", None, timeout_s=30, narrate=False)
+        assert signal.getsignal(signal.SIGTERM) is not None
+    finally:
+        signal.signal(signal.SIGTERM, previous)
+    assert order == ["signal sent", "closed", "delivered"]
+    assert not (project.root / ".mcp.json").exists()
+    assert not list((project.root / ".harness" / "sessions").glob("*.wall.json"))

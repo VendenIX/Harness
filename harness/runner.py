@@ -2,9 +2,11 @@
 reached, blocked on the owner, out of time or out of sessions.
 
 This is the single-project core of the supervisor (docs/design.md, section 6), without the
-sandbox and leases of M2: each session is `claude -p "/objective --auto <objective>"`; when it
-stops, the runner reads the graph and git to decide whether to start a fresh one. A session
-that changes nothing twice in a row stops the run (no endless loop).
+leases of M2: each session is `claude -p "/objective --auto <objective>"`, started inside the
+sandbox wall of `harness.sandbox` when the project sets `sandbox: true` (docs/design.md,
+section 13; D-015); when it stops, the runner
+reads the graph and git to decide whether to start a fresh one. A session that changes nothing
+twice in a row stops the run (no endless loop).
 """
 
 from __future__ import annotations
@@ -14,14 +16,17 @@ import datetime as dt
 import hashlib
 import json
 import os
+import shutil
 import signal
 import subprocess
 import sys
+import threading
 import time
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
-from harness import usage, visibility
+from harness import sandbox, usage, visibility
 from harness.project import Project
 from harness.tasks import graph as g
 from harness.tasks.model import Graph
@@ -135,28 +140,39 @@ def run_session(project: Project, cfg: RunConfig, session: int) -> dict[str, obj
 def claude_session(project: Project, text: str, label: str, permission_mode: str,
                    model: str | None, timeout_s: int, narrate: bool = True) -> dict[str, object]:
     """One fresh `claude -p` session, narrated live, its transcript in .harness/runs/; returns
-    its final `result` event (or an error) with the last subscription quota seen. Claude Code
-    stops the session itself at the per-session budget (`--max-budget-usd`); the runner kills
-    it above the hard quota threshold."""
+    its final `result` event (or an error) with the last subscription quota seen. With
+    `sandbox: true` in the project's configuration (D-015) the session runs inside the bwrap
+    wall and the result also holds the command that resumes it; otherwise it is a plain child
+    with the owner's environment and login. Claude Code stops the session itself at the
+    per-session budget (`--max-budget-usd`); the runner kills it above the hard quota
+    threshold."""
     budget = project.config.budget
     d = runs_dir(project)
     d.mkdir(parents=True, exist_ok=True)
+    claude = "claude"
+    if project.config.sandbox:
+        sandbox.require_tools()
+        claude = shutil.which("claude") or ""
+        if not claude:
+            raise SystemExit("`claude` is not on PATH")
+        for stale in sandbox.sweep(project.root):   # a run killed before it could clean up
+            _log(project, f"placeholder left by an earlier session, not removed: {stale}")
     stamp = dt.datetime.now().strftime("%Y%m%d-%H%M%S")
     transcript = d / f"{stamp}-{label}.jsonl"
-    argv = ["claude", "-p", text, "--output-format", "stream-json",
+    argv = [claude, "-p", text, "--output-format", "stream-json",
             "--verbose", "--permission-mode", permission_mode,
             "--name", f"harness:{project.config.name}:{label}",
             "--max-budget-usd", f"{budget.session_usd_max:g}"]
+    if project.config.sandbox:
+        argv += sandbox.CLAUDE_FLAGS
     if model:
         argv += ["--model", model]
     narrator = Narrator(root=str(project.root)) if narrate else None
     result: dict[str, object] = {"subtype": "no_result", "is_error": True}
     quota: usage.Quota | None = None
-    with transcript.open("w", encoding="utf-8") as out:
-        # HARNESS_RUN: the project's hooks know the runner starts the next session itself
-        proc = subprocess.Popen(argv, cwd=project.root, stdout=subprocess.PIPE,
-                                stderr=subprocess.STDOUT, text=True,
-                                env={**os.environ, "HARNESS_RUN": "1"})
+
+    def follow(proc: subprocess.Popen[str], out: Any) -> None:
+        nonlocal result, quota
         deadline = time.monotonic() + timeout_s
         assert proc.stdout is not None
         for line in proc.stdout:
@@ -183,9 +199,67 @@ def claude_session(project: Project, text: str, label: str, permission_mode: str
                 result = {"subtype": "timeout", "is_error": True}
                 break
         proc.wait()
+
+    if not project.config.sandbox:
+        with transcript.open("w", encoding="utf-8") as out:
+            # HARNESS_RUN: the project's hooks know the runner starts the next session itself
+            proc = subprocess.Popen(argv, cwd=project.root, stdout=subprocess.PIPE,
+                                    stderr=subprocess.STDOUT, text=True,
+                                    env={**os.environ, "HARNESS_RUN": "1"})
+            follow(proc, out)
+    else:
+        wall, left = _walled(project, label, argv, transcript, follow)
+        for p in left:
+            _log(project, f"placeholder not removed (not empty): {project.rel(p)}")
+        session_id = result.get("session_id")
+        result["resume"] = wall.resume_command(session_id if isinstance(session_id, str)
+                                               else None)
     result["transcript"] = project.rel(transcript)
     result["quota"] = quota
     return result
+
+
+def _walled(project: Project, label: str, argv: list[str], transcript: Path,
+            follow: Any) -> tuple[sandbox.Session, list[Path]]:
+    """Run one session inside the wall (HARNESS_RUN is set there too, sandbox.wall_env). The
+    placeholders are removed whatever happens, also on `harness stop` (SIGTERM); a second
+    SIGTERM during that cleanup is held until it ends, then delivered."""
+    previous = _exit_on_sigterm()
+    proc: subprocess.Popen[str] | None = None
+    wall: sandbox.Session | None = None
+    try:
+        wall = sandbox.open_session(project, label)
+        with transcript.open("w", encoding="utf-8") as out:
+            proc = wall.popen(argv, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+            follow(proc, out)
+    finally:
+        held: list[int] = []
+        if previous is not None:
+            signal.signal(signal.SIGTERM, lambda signum, frame: held.append(signum))
+        try:
+            if proc is not None and proc.poll() is None:
+                proc.kill()
+                proc.wait()
+            left = wall.close() if wall is not None else []
+        finally:
+            if previous is not None:
+                signal.signal(signal.SIGTERM, previous[0])
+                if held:
+                    signal.raise_signal(signal.SIGTERM)
+    return wall, left
+
+
+def _exit_on_sigterm() -> tuple[Any] | None:
+    """`harness stop` sends SIGTERM: exit through `finally` so the wall is cleaned up.
+    Returns the previous handler (in a tuple: it may be None), or None off the main thread."""
+    if threading.current_thread() is not threading.main_thread():
+        return None
+
+    def handler(signum: int, frame: object) -> None:
+        raise SystemExit(128 + signum)
+
+    previous = signal.signal(signal.SIGTERM, handler)
+    return (previous if previous is not None else signal.SIG_DFL,)
 
 
 def with_overrides(project: Project, cfg: RunConfig) -> Project:
@@ -205,6 +279,9 @@ def with_overrides(project: Project, cfg: RunConfig) -> Project:
 def run(project: Project, cfg: RunConfig) -> int:
     project = with_overrides(project, cfg)
     budget = project.config.budget
+    if project.config.sandbox:          # no token, no run: one line, before anything starts
+        sandbox.read_token()
+        sandbox.require_tools()
     branch = ensure_branch(project)
     _log(project, f"run start: objective {cfg.objective}, branch {branch}, "
                   f"until {cfg.until or '-'}, at most {cfg.max_sessions} sessions, "
@@ -253,6 +330,8 @@ def run(project: Project, cfg: RunConfig) -> int:
                       f"{f', ${cost:.2f}' if isinstance(cost, int | float) else ''}, "
                       f"{tokens.text()}, {len(commits.splitlines())} commit(s)"
                       f"{'; ' + quota.text() if quota else ''}; {result['transcript']}")
+        if "resume" in result:
+            _log(project, f"  resume: {result['resume']}")
         for c in commits.splitlines():
             _log(project, f"  commit {c}")
         text = str(result.get("result", "")).lower()
