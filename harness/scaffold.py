@@ -10,21 +10,25 @@ from __future__ import annotations
 
 import datetime as dt
 import difflib
+import json
 import os
 import re
 from dataclasses import dataclass, field
 from importlib import resources
 from pathlib import Path
+from typing import Any
 
 import yaml
 
 from harness import __version__
+from harness import visibility as vis
 
 BLOCK = re.compile(
     r"(?P<begin><!-- harness:managed begin (?P<name>[a-z0-9-]+)[^>]*-->\n)"
     r"(?P<body>.*?)"
     r"(?P<end><!-- harness:managed end (?P=name) -->)", re.S)
 MERGE_LINES = {".gitignore"}      # files completed line by line instead of created whole
+MERGE_JSON = {".claude/settings.json"}   # Harness hooks and env keys added, the rest kept
 
 PROFILES: dict[str, dict[str, str]] = {
     "generic": {"commands": "# project commands: to be written"},
@@ -65,22 +69,73 @@ def template_files(values: dict[str, str]) -> dict[Path, str]:
     return out
 
 
-def _values(root: Path, name: str, profile: str, path_prepend: list[str]) -> dict[str, str]:
+def _values(root: Path, name: str, profile: str, path_prepend: list[str],
+            visibility: str = "private") -> dict[str, str]:
     if profile not in PROFILES:
         raise SystemExit(f"unknown profile {profile!r} (profiles: {', '.join(PROFILES)})")
     return {"name": name, "date": dt.date.today().isoformat(), "version": __version__,
             "profile": profile, "commands": PROFILES[profile]["commands"],
-            "path_prepend": yaml.safe_dump(path_prepend, default_flow_style=True).strip()}
+            "path_prepend": yaml.safe_dump(path_prepend, default_flow_style=True).strip(),
+            "visibility": visibility}
+
+
+def merge_settings(current: dict[str, Any], wanted: dict[str, Any]) -> dict[str, Any]:
+    """`current` with the env keys, permission rules and hook commands of `wanted` it lacks;
+    everything else, and every value the project set, stays the project's."""
+    out: dict[str, Any] = json.loads(json.dumps(current))
+    perms = out.setdefault("permissions", {})
+    for kind, rules in (wanted.get("permissions") or {}).items():
+        have_rules = perms.setdefault(kind, [])
+        have_rules += [r for r in rules if r not in have_rules]
+    if not perms:
+        del out["permissions"]
+    env = out.setdefault("env", {})
+    for key, value in (wanted.get("env") or {}).items():
+        env.setdefault(key, value)
+    if not env:
+        del out["env"]
+    hooks = out.setdefault("hooks", {})
+    for event, groups in (wanted.get("hooks") or {}).items():
+        have = hooks.setdefault(event, [])
+        commands = {h.get("command") for grp in have for h in grp.get("hooks", [])}
+        for grp in groups:
+            if not any(h.get("command") in commands for h in grp.get("hooks", [])):
+                have.append(grp)
+    if not hooks:
+        del out["hooks"]
+    return out
+
+
+def _merged_json(dest: Path, text: str) -> str | None:
+    """New text of an existing settings file, or None when it already has everything (or is
+    not valid JSON: then it is left to the owner)."""
+    try:
+        current = json.loads(dest.read_text(encoding="utf-8"))
+    except json.JSONDecodeError:
+        return None
+    merged = merge_settings(current, json.loads(text))
+    return None if merged == current else json.dumps(merged, indent=2) + "\n"
 
 
 def init(root: Path, name: str | None = None, profile: str = "generic",
-         path_prepend: list[str] | None = None) -> Report:
+         path_prepend: list[str] | None = None, visibility: str = "private") -> Report:
+    """Create what is missing. `visibility` applies to a new project; an existing
+    project.yaml keeps its own (absent: tracked, the behaviour it was created with)."""
+    from harness import project as proj
+
     root = root.resolve()
     root.mkdir(parents=True, exist_ok=True)
-    values = _values(root, name or root.name, profile, path_prepend or [])
+    if visibility not in vis.MODES:
+        raise SystemExit(f"unknown visibility {visibility!r} ({', '.join(vis.MODES)})")
+    config = root / proj.CONFIG
+    if config.is_file():
+        visibility = proj.load(root).config.git.visibility
+    values = _values(root, name or root.name, profile, path_prepend or [], visibility)
     report = Report()
     for rel, text in template_files(values).items():
         dest = root / rel
+        if str(rel) in MERGE_LINES and visibility == "private":
+            continue                    # the ignore lines go to .git/info/exclude
         if str(rel) in MERGE_LINES and dest.exists():
             have = dest.read_text(encoding="utf-8").splitlines()
             missing = [ln for ln in text.splitlines() if ln and ln not in have]
@@ -88,6 +143,13 @@ def init(root: Path, name: str | None = None, profile: str = "generic",
                 sep = "" if not have or have[-1] == "" else "\n"
                 dest.write_text(dest.read_text(encoding="utf-8") + sep + "\n".join(missing)
                                 + "\n", encoding="utf-8")
+                report.updated.append(str(rel))
+            else:
+                report.kept.append(str(rel))
+            continue
+        if str(rel) in MERGE_JSON and dest.is_file():
+            if (merged := _merged_json(dest, text)) is not None:
+                dest.write_text(merged, encoding="utf-8")
                 report.updated.append(str(rel))
             else:
                 report.kept.append(str(rel))
@@ -105,6 +167,7 @@ def init(root: Path, name: str | None = None, profile: str = "generic",
     elif not claude.is_symlink():
         report.notes.append("CLAUDE.md exists as a file: merge it into AGENTS.md and replace it "
                             "with a symlink (`ln -sf AGENTS.md CLAUDE.md`) when ready")
+    report.notes += vis.setup(root, visibility)
     return report
 
 
@@ -119,11 +182,13 @@ def upgrade(root: Path, apply: bool = False) -> Report:
 
     p = proj.load(root)
     cfg = p.config
-    values = _values(p.root, cfg.name, cfg.profile, cfg.path_prepend)
+    values = _values(p.root, cfg.name, cfg.profile, cfg.path_prepend, cfg.git.visibility)
     report = Report()
     for rel, text in template_files(values).items():
         dest = p.root / rel
         wanted = _blocks(text)
+        if str(rel) in MERGE_LINES and cfg.git.visibility == "private":
+            continue                    # private: ignore lines live in .git/info/exclude
         if str(rel) in MERGE_LINES and dest.exists():
             lines = dest.read_text(encoding="utf-8").splitlines()
             missing = [ln for ln in text.splitlines() if ln and ln not in lines]
@@ -134,6 +199,16 @@ def upgrade(root: Path, apply: bool = False) -> Report:
                     sep = "" if not lines or lines[-1] == "" else "\n"
                     dest.write_text(dest.read_text(encoding="utf-8") + sep + "\n".join(missing)
                                     + "\n", encoding="utf-8")
+            continue
+        if str(rel) in MERGE_JSON and dest.is_file():
+            if (merged := _merged_json(dest, text)) is not None:
+                current = dest.read_text(encoding="utf-8")
+                report.updated.append(str(rel))
+                report.diffs.append("".join(difflib.unified_diff(
+                    current.splitlines(keepends=True), merged.splitlines(keepends=True),
+                    f"a/{rel}", f"b/{rel}")))
+                if apply:
+                    dest.write_text(merged, encoding="utf-8")
             continue
         if not dest.exists():
             if str(rel) not in MERGE_LINES:

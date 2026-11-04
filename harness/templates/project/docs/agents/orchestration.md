@@ -103,6 +103,40 @@ No endless loop: at most 2 attempts per task, 2 review rounds, 2 subagents at on
 edits, open owner questions; then the `/objective …` command to paste into a fresh session
 (remaining tasks in order, decisions already given by the owner).
 
+## Session length
+
+A long orchestrator session costs more at every turn and anchors on its own history; a fresh
+one that reads the files does better. You cannot measure your own context, so the project's
+hooks do: past `session.soft_tokens` (`.harness/project.yaml`) a message after
+`harness task close` says to start no new task; past `session.hard_tokens` it says to hand off
+the current task now. Either way, then:
+
+1. leave no task half done without a trace: close it, or record where it stands (handoff
+   with provenance);
+2. write `.harness/next.md` (overwrite it), in this format:
+
+   ```markdown
+   ---
+   objective: mvp              # the objective to continue
+   status: continue            # continue | reached | blocked (nothing moves without the owner)
+   ---
+   ## Summary
+   Tasks closed with their commits, numbers, reviews, taste decisions, gate edits, open owner
+   questions.
+
+   ## Next
+   /objective mvp: <remaining tasks in order, decisions already given by the owner>
+   ```
+
+   With `status: reached`, `## Next` proposes the owner's next objective as a command they can
+   run (`harness objective new "<goal>"`): a proposal only, objectives stay the owner's;
+3. stop with the stop summary.
+
+The owner continues with `/clear` then `/objective` (the new session is given
+`.harness/next.md`). Inside `session.run_window`, the hook hands the objective over to
+`harness run` instead, which continues in fresh unattended sessions: do no more work in the
+stopped session.
+
 ## Unattended runs (`--auto`)
 
 `harness run` starts fresh sessions with `/objective --auto <objective>` until the objective is
@@ -174,6 +208,7 @@ with the answers.
 | what did the reviewer say? | `docs/reviews/` and the task's `reviews` |
 | did the gate really pass, on this code? | the task's `gates`, logs in `.harness/gates/`, `harness task fresh <id>` |
 | why this choice? already tried? | `harness mem digest`, `docs/memory/INDEX.md` |
+| history of the graph, memory, reviews, agent files | `harness visibility` says where they are versioned; under `private` (or `knowledge` for the agent files) they are in the sidecar: `git --git-dir=.harness/git --work-tree=. log -- <path>` (same for `show HEAD:<path>`) |
 <!-- harness:managed end protocol -->
 
 ## Project-specific additions

@@ -7,7 +7,8 @@ description: Orchestrate an objective of the project end to end (plan in the tas
 You are the orchestrator of this project. Objective given by the owner:
 $ARGUMENTS
 
-(No argument: resume the highest-priority active objective of `docs/tasks/graph.yaml`.)
+(No argument: continue from `.harness/next.md` when the session was given it, otherwise resume
+the highest-priority active objective of `docs/tasks/graph.yaml`.)
 
 If the arguments start with `--auto`, this is an **unattended** session started by
 `harness run`: apply the "Unattended runs" rules of `docs/agents/orchestration.md` (no questions,
@@ -32,4 +33,6 @@ only the given objective, one batch then stop, mind the window end).
    move, or (interactive) when a decision belongs to the owner; with `--auto`, after one batch: summary (tasks and commits, numbers, reviews, gates, taste
    decisions, gate edits, open owner questions), then the `/objective …` command to paste into a
    fresh session. Never `git push`, never merge into a protected branch.
+7. When a Harness hook says the session is long, apply "Session length" in
+   `docs/agents/orchestration.md`: no new task, write `.harness/next.md`, stop.
 <!-- harness:managed end skill -->
