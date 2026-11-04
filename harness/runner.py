@@ -147,14 +147,16 @@ def claude_session(project: Project, text: str, label: str, permission_mode: str
     per-session budget (`--max-budget-usd`); the runner kills it above the hard quota
     threshold."""
     budget = project.config.budget
-    d = runs_dir(project)
-    d.mkdir(parents=True, exist_ok=True)
     claude = "claude"
     if project.config.sandbox:
         sandbox.require_tools()
         claude = shutil.which("claude") or ""
         if not claude:
             raise SystemExit("`claude` is not on PATH")
+        _walled_preflight(project)
+    d = runs_dir(project)
+    d.mkdir(parents=True, exist_ok=True)
+    if project.config.sandbox:
         for stale in sandbox.sweep(project.root):   # a run killed before it could clean up
             _log(project, f"placeholder left by an earlier session, not removed: {stale}")
     stamp = dt.datetime.now().strftime("%Y%m%d-%H%M%S")
@@ -217,6 +219,15 @@ def claude_session(project: Project, text: str, label: str, permission_mode: str
     result["transcript"] = project.rel(transcript)
     result["quota"] = quota
     return result
+
+
+def _walled_preflight(project: Project) -> None:
+    """Before the supervisor's first write under the project for a walled session: no
+    planted symlink on its paths (fail closed, sandbox.prepare), and the supervisor's own git
+    never runs the config of a nested repository a session committed (sandbox.HOST_GIT_CONFIG,
+    inherited by every git this process starts)."""
+    sandbox.prepare(project.root)
+    sandbox.harden_host_git(os.environ)
 
 
 def _walled(project: Project, label: str, argv: list[str], transcript: Path,
@@ -282,6 +293,7 @@ def run(project: Project, cfg: RunConfig) -> int:
     if project.config.sandbox:          # no token, no run: one line, before anything starts
         sandbox.read_token()
         sandbox.require_tools()
+        _walled_preflight(project)
     branch = ensure_branch(project)
     _log(project, f"run start: objective {cfg.objective}, branch {branch}, "
                   f"until {cfg.until or '-'}, at most {cfg.max_sessions} sessions, "

@@ -472,10 +472,18 @@ the planning sessions of `harness objective new`) goes through `harness/sandbox.
   caches and envs directories (`.harness/cache/{pip,conda-pkgs}`, `.harness/envs`, each
   ignoring itself in git); under a shared `flock` on `.harness/sessions/wall.lock`, held
   until the session ends, it creates the placeholders of the missing protected paths and
-  records them with their identity (device, inode, ctime) and its pid;
+  records them with their identity (device, inode, ctime) and its pid. Every directory and
+  file it creates or writes under the project is reached without following a symlink
+  (component by component from the root with `O_NOFOLLOW`, files with `O_EXCL|O_NOFOLLOW`);
+  a planted symlink or non-directory fails closed with one line (`sandbox.WallError`) before
+  any write, also in `runner` before its first write under `.harness`, whose own git commands
+  then ignore submodules and fsmonitor (`sandbox.harden_host_git`);
 - `Wall.argv` builds `systemd-run --user --scope -p CPUQuota=<n*100>% -- bwrap ...`
   (pure; the full layout is `docs/design.md` 13.1-13.5): tmpfs home, project rw at its path
-  with ro overlays or placeholders on Claude Code's protected paths, conda base ro with only
+  with ro overlays or placeholders on Claude Code's protected paths (`.git/commondir`
+  included), `.harness`, `.harness/cache`, `.harness/envs`, `.git` and the sidecar
+  `.harness/git` self-bound so none can be renamed away (P-005), `.harness/runs` and
+  `.harness/project.yaml` ro, conda base ro with only
   `harness-stable` and its `path_prepend` envs (writable envs only in `.harness/envs`),
   `--clearenv` plus the whitelist, `taskset -c` on the first `n` CPUs of the runner's
   affinity, and `claude` with `--strict-mcp-config` and the `--settings`
@@ -492,7 +500,9 @@ real bwrap with ordinary commands (`tests/test_sandbox.py`): other projects, `~/
 `~/.claude`, `~/.harness` and `~/Documents` invisible, the project writable and its protected
 paths read-only, installs outside the project's envs refused, `conda create -n/-p` and the
 caches under the project, the parent's secrets absent, placeholders gone after a kill of the
-runner, two overlapping walls keeping their masks, and one run through the real
+runner, two overlapping walls keeping their masks, `.git`, `.harness` and every self-bound
+or masked directory refusing a rename, planted symlinks failing closed with nothing written
+outside, the last of two simultaneous ends cleaning everything, and one run through the real
 `systemd-run --user --scope` (skipped without a user systemd).
 
 ## 10. Planning under Owner Approval
@@ -583,9 +593,12 @@ that a session writing only hidden memory still counts as progress.
   writable by the session, so it can widen itself within that session (research 2.2). A domain
   allowlist proxy (`--unshare-net`) is a later step and a new dependency decision (D-001).
 - **Sandbox v1: open points.** How to revoke the token (not documented on the pages read,
-  research 2.6); the results of the live check (D-005); a session can edit
-  `.harness/project.yaml` (turn `sandbox` off, add a `path_prepend` env) for the next run, and
-  the rest of `.harness/` (gate records, run logs) is writable inside the wall; the
+  research 2.6); the results of the live check (D-005); `.harness/project.yaml` and
+  `.harness/runs/` are ro inside the wall, but a session can commit a `project.yaml` change on a
+  branch that a later host checkout brings back, and the rest of `.harness/` (gate records,
+  proposals, `next.md`) is writable inside; a committed nested repository (gitlink) runs its
+  own `core.fsmonitor` at the owner's own `git status` (the supervisor's git ignores
+  submodules); `planner.py` writes `.harness/proposals/` by path (design 13.7); the
   `.harness/sessions/`, `cache/` and `envs/` directories ignore themselves with their own
   `.gitignore` rather than through the project template's `dot-gitignore`.
 - **Sandbox pitfalls, for the implementation.** `AllowedCPUs=` is recorded and silently

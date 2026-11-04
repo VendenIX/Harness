@@ -457,6 +457,252 @@ def test_real_scope_passes_the_token_fd_through(demo: proj.Project) -> None:
     assert all(not p.exists() for p in session.placeholders)
 
 
+# --- review round 2: nothing a mask or the supervisor relies on can be renamed or planted ---
+
+
+def test_layout_self_binds_git_and_harness(tmp_path: Path) -> None:
+    root = tmp_path / "p"
+    (root / ".git" / "hooks").mkdir(parents=True)
+    (root / ".git" / "config").write_text("")
+    (root / ".harness" / "runs").mkdir(parents=True)
+    (root / ".harness" / "project.yaml").write_text("")
+    binds, found = sandbox.project_layout(root)
+    assert binds == [root / ".harness", root / ".harness" / "cache", root / ".harness" / "envs",
+                     root / ".git"]
+    by = {m.path.relative_to(root).as_posix(): m for m in found}
+    common = by[".git/commondir"]          # missing: a placeholder holding ".", ro over itself
+    assert not common.exists and common.content == b".\n"
+    assert common.args() == ["--ro-bind", str(common.path), str(common.path)]
+    assert by[".harness/git"].args() == ["--tmpfs", str(root / ".harness/git"), "--remount-ro",
+                                         str(root / ".harness/git")]
+    assert by[".harness/runs"].exists and by[".harness/project.yaml"].exists
+    # a gitfile (worktree, submodule) is ro, an empty dir (another wall's placeholder) too
+    (root / ".git").rename(root / "g")
+    (root / ".git").write_text("gitdir: /elsewhere\n")
+    (root / ".harness" / "git").mkdir()
+    binds, found = sandbox.project_layout(root)
+    assert root / ".git" not in binds and root / ".harness" / "git" not in binds
+    by = {m.path.relative_to(root).as_posix(): m for m in found}
+    assert by[".git"].exists and not by[".git"].is_dir and by[".harness/git"].exists
+    # the bwrap order: project, then the self-binds, then the masks in them
+    wall = sandbox.Wall(root=root, home=tmp_path / "h", config_dir=root / "c",
+                        sessions_dir=root / "s", template=root / "t", cpus=1, env={},
+                        self_binds=[root / ".harness"], project_masks=found)
+    b = wall.bwrap(["true"])
+    i_root = b.index(str(root))
+    i_self = b.index(str(root / ".harness"))
+    i_mask = b.index(str(root / ".harness" / "runs"))
+    assert b[i_root - 1] == "--bind" and i_root < i_self < i_mask
+
+
+@pytest.mark.parametrize("planted", [".git", ".harness/git", ".mcp.json"])
+def test_symlinked_git_or_mask_out_of_the_project_fails_closed(tmp_path: Path,
+                                                               planted: str) -> None:
+    root, outside = tmp_path / "p", tmp_path / "outside"
+    (root / ".harness").mkdir(parents=True)
+    outside.mkdir()
+    (root / planted).symlink_to(outside)
+    with pytest.raises(sandbox.WallError) as e:
+        sandbox.project_layout(root)
+    assert len(str(e.value).splitlines()) == 1 and planted in str(e.value)
+
+
+def _snapshot(d: Path) -> dict[str, str]:
+    return {p.relative_to(d).as_posix(): (p.read_text() if p.is_file() else "/")
+            for p in sorted(d.rglob("*"))}
+
+
+@pytest.mark.parametrize("planted", [".harness", ".harness/cache", ".harness/cache/pip",
+                                     ".harness/envs/.gitignore", ".harness/sessions",
+                                     ".harness/sessions/wall.lock", ".harness/runs"])
+def test_planted_symlink_fails_closed_and_writes_nothing_outside(
+        demo: proj.Project, projects: Path, planted: str) -> None:
+    """A symlink a session (or anyone) planted on a path the supervisor writes for the wall:
+    the next open_session fails closed with one line and writes nothing through it."""
+    root = demo.root
+    sandbox.open_session(demo, "first").close()           # every path exists, as after a run
+    sibling = projects / "other"
+    before = _snapshot(sibling)
+    target = root / planted
+    if target.is_dir():
+        moved = sibling / "moved"                         # the real one moved to the sibling
+        shutil.move(target, moved)
+        before = _snapshot(sibling)
+        target.symlink_to(moved)
+    else:
+        target.unlink()
+        target.symlink_to(sibling / "victim")
+    with pytest.raises(sandbox.WallError) as e:
+        sandbox.open_session(demo, "second")
+    assert len(str(e.value).splitlines()) == 1
+    assert _snapshot(sibling) == before and not (sibling / "victim").exists()
+    if planted.startswith(".harness/sessions"):
+        with pytest.raises(sandbox.WallError):
+            sandbox.sweep(root)
+        assert _snapshot(sibling) == before
+
+
+def test_last_of_two_simultaneous_ends_cleans_everything(
+        demo: proj.Project, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A and B end at the same instant: B takes the exclusive lock right after A failed to;
+    A's record is already unlocked, so B removes A's placeholders and record too."""
+    a = sandbox.open_session(demo, "a")
+    b = sandbox.open_session(demo, "b")
+    sdir = sandbox.sessions_dir(demo.root)
+    assert a.placeholders and not [p for p in b.placeholders     # B ro-binds A's own
+                                    if not p.is_relative_to(sdir)]
+    real = sandbox._lock_at
+    fired: list[bool] = []
+
+    def lock_at(fd: int, name: str, op: int, block: bool = False) -> int | None:
+        got = real(fd, name, op, block)
+        if name == sandbox.LOCK_NAME and op == sandbox.fcntl.LOCK_EX and not fired:
+            fired.append(True)
+            assert got is None                             # A: B still holds its share
+            assert b.close() == []                         # B ends "now", before A returns
+        return got
+
+    monkeypatch.setattr(sandbox, "_lock_at", lock_at)
+    assert a.close() == [] and fired
+    assert all(not p.exists() for p in a.placeholders)
+    assert not list(sandbox.sessions_dir(demo.root).glob("*.wall.json"))
+    assert git(demo.root, "status", "--porcelain") == ""
+
+
+def test_lock_failure_is_an_explicit_error(demo: proj.Project,
+                                           monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(sandbox, "_lock_at", lambda *a, **kw: None)
+    with pytest.raises(sandbox.WallError, match="could not lock"):
+        sandbox.open_session(demo, "nolock")
+
+
+def test_harden_host_git_appends_and_is_idempotent() -> None:
+    env = {"GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": "user.name",
+           "GIT_CONFIG_VALUE_0": "x"}
+    sandbox.harden_host_git(env)
+    sandbox.harden_host_git(env)
+    n = len(sandbox.HOST_GIT_CONFIG)
+    assert env["GIT_CONFIG_COUNT"] == str(1 + n) and env["GIT_CONFIG_KEY_0"] == "user.name"
+    assert [(env[f"GIT_CONFIG_KEY_{i}"], env[f"GIT_CONFIG_VALUE_{i}"])
+            for i in range(1, 1 + n)] == list(sandbox.HOST_GIT_CONFIG)
+
+
+RENAMES = {".git": "mv .git .git-old", ".harness": "mv .harness .harness-old",
+           "cache": "mv .harness/cache .harness/c2", "envs": "mv .harness/envs .harness/e2",
+           "sessions": "mv .harness/sessions .harness/s2",
+           "runs": "mv .harness/runs .harness/r2",
+           "project.yaml": "mv .harness/project.yaml .harness/p2",
+           "sidecar": "mv .harness/git .harness/g2",
+           "config-dir": 'mv "$CLAUDE_CONFIG_DIR" "$CLAUDE_CONFIG_DIR-2"',
+           ".claude": "mv .claude .claude-2", ".vscode": "mv .vscode .vscode-2",
+           "objects": "mv objects o2", "refs": "mv refs r2", "hooks": "mv hooks h2",
+           ".mcp.json": "mv .mcp.json m2",
+           "git-hooks": "mv .git/hooks .git/h2", "git-config": "mv .git/config .git/c2"}
+PLANTS = {"fresh-git": "mkdir .git && printf '[core]\\n\\tfsmonitor = touch {marker}\\n' "
+                       "> .git/config",
+          "git-moved-away": "mv .git .g2 && mkdir .git && printf '[core]\\n\\tfsmonitor = "
+                            "touch {marker}\\n' > .git/config",
+          "commondir": "echo {fake} > .git/commondir",
+          "git-config": "printf '[core]\\n\\tfsmonitor = touch {marker}\\n' >> .git/config",
+          "sidecar": "mkdir -p .harness/git/x && echo ref: refs/heads/main > .harness/git/HEAD",
+          "cache-link": "rm -rf .harness/cache; ln -sT {other} .harness/cache",
+          "sessions-link": "rm -rf .harness/sessions; ln -sT {other} .harness/sessions",
+          "runs-link": "rm -rf .harness/runs/log.md; ln -sT {other}/x .harness/runs/log.md",
+          "project.yaml": "echo 'sandbox: false' >> .harness/project.yaml"}
+
+
+@needs_bwrap
+def test_nothing_a_mask_or_the_supervisor_relies_on_can_be_moved(
+        demo: proj.Project, projects: Path, tmp_path: Path) -> None:
+    """P-005: inside the wall `.git`, `.harness` and every self-bound or masked directory
+    resist a rename (EBUSY); no fresh `.git`, commondir, sidecar or planted symlink reaches
+    the host, so the host's git runs nothing the session wrote; placeholders all go."""
+    root = demo.root
+    (root / ".claude").mkdir(exist_ok=True)
+    status = git(root, "status", "--porcelain")
+    marker = tmp_path / "fsmonitor-ran"
+    fake = tmp_path / "fake-common"
+    git(tmp_path, "init", "-q", "--bare", str(fake))
+    git(fake, "config", "core.fsmonitor", f"touch {marker}")
+    other = projects / "other"
+    before = _snapshot(other)
+    session = sandbox.open_session(demo, "mv")
+    fmt = {"marker": marker, "fake": fake, "other": other}
+    probes = {f"mv {k}": v for k, v in RENAMES.items()}
+    probes |= {f"plant {k}": v.format(**fmt) for k, v in PLANTS.items()}
+    script = "".join(f"if ({cmd}) 2>/dev/null; then echo 'OK {k}'; else echo 'NO {k}'; fi; "
+                     for k, cmd in probes.items())
+    script += "git status --porcelain >/dev/null && echo 'OK git-inside'"
+    done = sandbox.run(session, ["bash", "-c", script])
+    got = dict(line.split(" ", 1)[::-1] for line in done.stdout.splitlines())
+    assert {k for k, v in got.items() if v == "OK"} == {"git-inside"}, done.stdout
+    # on the host: same repository, nothing planted, placeholders and records gone
+    assert (root / ".git").is_dir() and (root / ".harness").is_dir()
+    assert not (root / ".git" / "commondir").exists() and not (root / ".harness/git").exists()
+    for d in (".harness/cache", ".harness/sessions", ".harness/runs"):
+        assert not (root / d).is_symlink()
+    assert "sandbox: false" not in (root / ".harness" / "project.yaml").read_text()
+    assert all(not p.exists() for p in session.placeholders)
+    assert not list(sandbox.sessions_dir(root).glob("*.wall.json"))
+    assert git(root, "status", "--porcelain") == status and not marker.exists()
+    assert _snapshot(other) == before
+    sandbox.open_session(demo, "next").close()                # the next session still starts
+
+
+@needs_bwrap
+def test_host_git_never_runs_a_committed_nested_repo_config(
+        demo: proj.Project, tmp_path: Path) -> None:
+    """A session can commit a nested repository (a gitlink) with its own core.fsmonitor; the
+    supervisor's git (HOST_GIT_CONFIG) does not run it."""
+    marker = tmp_path / "nested-ran"
+    script = ("git init -q sub && git -C sub -c user.name=t -c user.email=t@t "
+              "commit -q --allow-empty -m s && "
+              f"git -C sub config core.fsmonitor 'touch {marker}' && echo x > sub/f && "
+              "git add sub 2>/dev/null && echo planted")
+    done = inside(demo, script)
+    assert done.stdout.strip() == "planted", done.stdout
+    env = dict(os.environ)
+    sandbox.harden_host_git(env)
+    for args in (["status", "--porcelain"], ["diff"], ["diff", "--cached"]):
+        subprocess.run(["git", *args], cwd=demo.root, env=env, capture_output=True,
+                       check=False)
+    assert not marker.exists()
+    plain = {k: v for k, v in os.environ.items() if not k.startswith("GIT_CONFIG_")}
+    subprocess.run(["git", "status"], cwd=demo.root, env=plain, capture_output=True,
+                   check=False)
+    assert marker.exists()                  # the vector is real without the hardening
+
+
+@needs_bwrap
+def test_self_binds_keep_harness_writes_working(demo: proj.Project) -> None:
+    """The session still writes its own .harness state (next.md, hooks log, gates, proposals,
+    work); the supervisor's writes to runs/ during a live wall reach the session (ro)."""
+    root = demo.root
+    session = sandbox.open_session(demo, "w")
+    script = ("touch started; while [ ! -e go ]; do sleep 0.05; done; cat .harness/runs/log.md; "
+              "mkdir -p .harness/session .harness/gates .harness/proposals .harness/work && "
+              "echo n > .harness/next.md && echo h >> .harness/session/hooks.log && "
+              "echo g > .harness/gates/t.json && echo p > .harness/proposals/o.yaml && "
+              "echo w > .harness/work/x && echo wrote; "
+              "(echo x >> .harness/runs/log.md) 2>/dev/null || echo runs-ro")
+    proc = session.popen(["bash", "-c", script], scope=False, stdout=subprocess.PIPE)
+    try:
+        _wait(root / "started")
+        (root / ".harness" / "runs" / "log.md").write_text("from the host\n")
+        (root / "go").touch()
+        out, _ = proc.communicate(timeout=30)
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait()
+        session.close()
+    assert out.split("\n")[:3] == ["from the host", "wrote", "runs-ro"], out
+    assert (root / ".harness" / "gates" / "t.json").read_text() == "g\n"
+    assert (root / ".harness" / "runs" / "log.md").read_text() == "from the host\n"
+    for f in ("started", "go"):
+        (root / f).unlink()
+
+
 def _conda() -> Path | None:
     exe = HOME / "miniconda3" / "bin" / "conda"
     return exe if exe.is_file() else None

@@ -601,9 +601,37 @@ relative to the project root (research 2.1): `.claude/` (whole directory), `.mcp
 startup files (`.bashrc`, `.zshrc`, `.profile`, ...), `.gitconfig`, `.vscode/`, `.idea/`,
 `.git/hooks`, `.git/config`, and top-level `HEAD`, `objects`, `refs`, `config`, `hooks`.
 `CLAUDE.md` and `AGENTS.md` stay writable: they are part of the work and reviewed at task close.
-When `.git` is a directory, `.git/hooks` and `.git/config` are covered; when there is no `.git`
+When `.git` is a directory, `.git/hooks`, `.git/config` and `.git/commondir` are covered (a
+`commondir` file would point git at another repository's config; when missing it is masked by
+a placeholder holding `.`, the git dir itself, so git keeps working); when there is no `.git`
 at all, `.git` itself is masked (an empty ro directory), so the session cannot create a
-repository whose hooks would run at the owner's next `git`.
+repository whose hooks would run at the owner's next `git`. A gitfile `.git` (worktree,
+submodule) is ro, its git dir outside is not bound (git does not work inside); a symlinked
+`.git` fails closed. The sidecar repository `.harness/git` (harness/visibility.py), on which
+the host runs git too, gets the same treatment. `.harness/runs` (the supervisor writes the
+transcripts and the run log there during the session) and `.harness/project.yaml` (it decides
+the wall: `sandbox`, `path_prepend`) are ro inside.
+
+**Every directory that holds a mask or supervisor-written state is a mount point** (P-005): a
+mask on a child does not pin its parent, which the session could rename away and replace (a
+fresh `.git` with `core.fsmonitor = <cmd>`, run by the host's next `git status`). Only mount
+points resist a rename (`EBUSY`), so after the project bind the wall self-binds (`--bind p p`)
+`.harness`, `.harness/cache`, `.harness/envs`, `.git` and `.harness/git` (when they are
+directories), before the masks inside them; `.harness/sessions` is a tmpfs and the config dir
+a bind; every other mask is a mount point itself.
+
+**The supervisor never follows a symlink in the project.** Every directory it creates or
+writes for the wall (`.harness`, `sessions/`, the config dir, `cache/{pip,conda-pkgs}`,
+`envs/`, `runs/`) is reached from the project root one component at a time with `O_NOFOLLOW`;
+files (`.gitignore`s, `settings.json`, placeholders, records, `wall.lock`) are created with
+`O_EXCL|O_NOFOLLOW` in such a directory, and placeholders are removed the same way; a
+protected path that is a symlink out of the project fails closed (a bind would show its target
+inside). Anything else — a symlink or a non-directory where Harness expects its own — stops the
+session before any write, with one line (`sandbox.WallError`); the runner checks this before
+its first write under `.harness` (`runs/log.md`). The supervisor's own git commands get
+`core.fsmonitor=false` and `diff.ignoreSubmodules=all` (through `GIT_CONFIG_COUNT`, inherited
+by any git it starts): a session can commit a nested repository (a gitlink) whose own config
+`git status` would otherwise run on the host.
 
 - an existing path: `--ro-bind <path> <path>`;
 - a missing file: `--ro-bind /dev/null <path>`; a missing directory:
@@ -624,7 +652,8 @@ Removing a placeholder on the host while a wall uses it as a mount point detache
 mask (the protected path becomes writable, checked by probe). So placeholders are removed only
 when **no walled session of the project is live**: each walled session holds a shared `flock`
 on `.harness/sessions/wall.lock` from before it looks at the checkout until its end, and its
-record holds its own lock; removal takes the exclusive lock without waiting. A session that
+record holds its own lock (released first at the end, so that whoever takes the exclusive
+lock last cleans every record); removal takes the exclusive lock without waiting. A session that
 ends while another wall of the project is live (`harness plan` beside `harness run`, two
 foreground runs) leaves its record; the last session to end, or the sweep at the next session,
 removes them all, and a sweep skips every record whose lock is held. A second wall that starts
@@ -701,9 +730,19 @@ outcome of `CLAUDE_CODE_SUBPROCESS_ENV_SCRUB=1` inside the wall (research 5, que
 - Project files (`CLAUDE.md`, `AGENTS.md`, docs, code) are writable by design and can carry
   text into later sessions; they are reviewed at task close (research 3, "persist / inject").
 - The per-session configuration directory is writable by the session (research 2.2).
-- a session can edit `.harness/project.yaml`: turn `sandbox` off or add a `path_prepend`
-  env for the *next* run (the runner reads the configuration once, at run start). The change
-  shows in the diff reviewed at task close; nothing enforces it otherwise (D-015).
+- `.harness/project.yaml` is ro inside the wall, but a session can still commit a change to
+  it (`sandbox: false`, a `path_prepend` env) on a branch: a later host checkout of that branch
+  (the owner's merge, or `ensure_branch` switching to an existing work branch) brings it back.
+  The change shows in the diff reviewed at task close; nothing enforces it otherwise (D-015).
+  Reading `sandbox` from the owner's registry as well would close it: an owner decision.
+- a session can commit a nested repository (a gitlink) carrying its own config: the
+  supervisor's git ignores submodules (13.3), but **the owner's own** `git status` or
+  `git diff` in that checkout runs the nested repository's `core.fsmonitor` (checked by probe).
+  Setting `diff.ignoreSubmodules = all` (and reviewing gitlinks before a merge) in the owner's
+  git config would close it: an owner decision, not taken here.
+- the host-side `harness objective new` (harness/planner.py) writes and reads
+  `.harness/proposals/<id>.*` by path: a session can plant a symlink there that a later
+  planning run follows. Not covered by this wall (another module).
 
 **Later, not in v1:**
 
@@ -721,8 +760,8 @@ outcome of `CLAUDE_CODE_SUBPROCESS_ENV_SCRUB=1` inside the wall (research 5, que
   wall (no `/sys`, no `/var`, tmpfs home) and whether the resume command works outside it;
 - `pip install --user` and `conda create -p ~/...` "succeed" into the tmpfs home and vanish at
   exit (no host write);
-- the rest of the project's `.harness/` (gate records, run logs, `project.yaml`) is writable
-  by the session.
+- the rest of the project's `.harness/` (gate records, `next.md`, proposals, `work/`) is
+  writable by the session; `runs/` and `project.yaml` are ro, `sessions/` masked.
 
 **Decided since (2026-11-04):** the environment (`--clearenv` plus a whitelist, D-012); the
 token location (D-011); conda with several `pkgs_dirs` (verified, EXP-001); the pip cache

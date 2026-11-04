@@ -25,6 +25,13 @@ def _wall(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     token.parent.mkdir(parents=True, exist_ok=True)
     token.write_text("test-token\n")
     monkeypatch.setattr(sandbox, "scope_prefix", lambda cpus: [])
+    # sandbox.harden_host_git writes these into os.environ: restored after each test (setenv
+    # first: monkeypatch records nothing for a delenv of an unset variable)
+    for k in ("GIT_CONFIG_COUNT", *(f"GIT_CONFIG_{x}_{i}" for x in ("KEY", "VALUE")
+                                    for i in range(4))):
+        monkeypatch.setenv(k, os.environ.get(k, ""))
+        if not os.environ[k]:
+            monkeypatch.delenv(k)
     if not shutil.which("bwrap"):
         monkeypatch.setattr(sandbox, "require_tools", lambda: None)
         monkeypatch.setattr(sandbox.Wall, "argv", lambda self, inner, fd=None: inner)
@@ -280,6 +287,35 @@ def test_run_without_token_stops_before_any_session(project: proj.Project,
     with pytest.raises(SystemExit, match="no token for unattended sessions"):
         runner.run(walled(project), runner.RunConfig("o1", None, 2, "auto", None, 60))
     assert not (project.root / ".harness" / "sessions").exists()
+
+
+def test_planted_harness_symlink_stops_a_walled_run_before_any_write(
+        project: proj.Project, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """`.harness` replaced by a symlink to a sibling project: the run and the session fail
+    closed with one line; nothing is written through it (no runs/, log, sessions there)."""
+    project = walled(project)
+    graph(project, [t("a")])
+    fake_claude(tmp_path / "bin", "echo '{}'\n")
+    monkeypatch.setenv("PATH", f"{tmp_path / 'bin'}{os.pathsep}{os.environ['PATH']}")
+    sibling = tmp_path / "other"
+    sibling.mkdir()
+    shutil.move(project.root / ".harness", sibling / "moved")
+    (project.root / ".harness").symlink_to(sibling / "moved")
+    before = sorted(str(p) for p in sibling.rglob("*"))
+    with pytest.raises(sandbox.WallError) as e:
+        runner.run(project, runner.RunConfig("o1", None, 2, "auto", None, 60))
+    assert len(str(e.value).splitlines()) == 1 and ".harness" in str(e.value)
+    with pytest.raises(sandbox.WallError):
+        runner.claude_session(project, "x", "s", "auto", None, timeout_s=5, narrate=False)
+    assert sorted(str(p) for p in sibling.rglob("*")) == before
+
+
+def test_walled_preflight_hardens_the_supervisors_git(project: proj.Project) -> None:
+    runner._walled_preflight(walled(project))
+    n = int(os.environ["GIT_CONFIG_COUNT"])
+    keys = {os.environ[f"GIT_CONFIG_KEY_{i}"]: os.environ[f"GIT_CONFIG_VALUE_{i}"]
+            for i in range(n)}
+    assert keys == dict(sandbox.HOST_GIT_CONFIG)
 
 
 @needs_bwrap

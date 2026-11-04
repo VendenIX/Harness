@@ -21,6 +21,17 @@ wall uses it detaches the mask. So every walled session holds a shared lock on
 placeholders are removed only under the exclusive lock, that is when no walled session of the
 project is live; the last one to end removes them all. Each record also holds its own lock
 while its session is live, so a sweep skips it.
+
+A mask only holds while its parent cannot be renamed away (P-005): only mount points resist a
+rename (EBUSY). So every directory that holds a mask or state the supervisor writes is itself a
+mount point inside the wall: the project bind, `.git` and the sidecar `.harness/git`
+(self-bound, then their `hooks`, `config` and `commondir` masked), `.harness`, `.harness/cache`,
+`.harness/envs` (self-bound), `.harness/sessions` (tmpfs), the config dir (bound),
+`.harness/runs` and `.harness/project.yaml` (ro). On the host the supervisor never follows a
+symlink in the project: every directory it creates or writes for the wall is reached component
+by component with `O_NOFOLLOW` from the project root, every file is opened with `O_NOFOLLOW`
+(new ones with `O_EXCL`), and anything else fails closed (`WallError`, one line) before any
+write.
 """
 
 from __future__ import annotations
@@ -31,8 +42,10 @@ import fcntl
 import json
 import os
 import shutil
+import stat
 import subprocess
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping, MutableMapping
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import IO, Any
@@ -59,6 +72,22 @@ PROTECTED: tuple[tuple[str, bool], ...] = (
     ("HEAD", False), ("objects", True), ("refs", True), ("config", False), ("hooks", True),
 )
 GIT_PROTECTED: tuple[tuple[str, bool], ...] = (("hooks", True), ("config", False))
+# a `commondir` file redirects git to another repository's config (and its core.fsmonitor):
+# masked, when missing, by a placeholder holding "." (the git dir itself), so git still works
+COMMONDIR = "commondir"
+COMMONDIR_TEXT = b".\n"
+# the sidecar repository of harness/visibility.py: the host runs git on it too
+SIDECAR = Path(".harness") / "git"
+# under .harness: written by the supervisor during a session (runs/), or deciding the wall
+# itself (project.yaml: `sandbox`, `path_prepend`): read-only inside
+HARNESS_RO: tuple[tuple[str, bool], ...] = (("runs", True), ("project.yaml", False))
+# plain directories the supervisor makes (and may write) under the project for the wall
+HARNESS_DIRS = (".harness", ".harness/sessions", ".harness/cache", ".harness/cache/pip",
+                ".harness/cache/conda-pkgs", ".harness/envs", ".harness/runs")
+SELF_BOUND = (".harness", ".harness/cache", ".harness/envs")
+# config forced on the supervisor's own git commands (runner, visibility): a session can
+# commit a nested repository (a gitlink) whose own config the host's `git status` would run
+HOST_GIT_CONFIG = (("core.fsmonitor", "false"), ("diff.ignoreSubmodules", "all"))
 # settings inside the per-session CLAUDE_CONFIG_DIR, read-only for the session (13.5)
 CONFIG_PROTECTED: tuple[tuple[str, bool], ...] = (
     ("settings.json", False), ("CLAUDE.md", False), ("agents", True), ("skills", True),
@@ -87,35 +116,91 @@ def read_token(path: Path | None = None) -> str:
     return token
 
 
+class WallError(SystemExit):
+    """Fail closed: no wall, no session, nothing written; a one-line reason."""
+
+
+def _refuse(path: Path, why: str) -> WallError:
+    return WallError(f"sandbox: {path} {why}; no walled session starts (fail closed): "
+                     "check what replaced it")
+
+
 @dataclass(frozen=True)
 class Mask:
-    """A protected path: ro-bound when it exists, masked by an empty placeholder otherwise."""
+    """A protected path: ro-bound when it exists, masked by an empty placeholder otherwise
+    (a placeholder with `content` is ro-bound over itself)."""
     path: Path
     is_dir: bool
     exists: bool
+    content: bytes = b""
 
     def args(self) -> list[str]:
         p = str(self.path)
-        if self.exists:
+        if self.exists or self.content:
             return ["--ro-bind", p, p]
         if self.is_dir:
             return ["--tmpfs", p, "--remount-ro", p]
         return ["--ro-bind", "/dev/null", p]     # never --ro-bind-try (P-003)
 
 
-def masks(base: Path, entries: tuple[tuple[str, bool], ...]) -> list[Mask]:
-    return [Mask(base / rel, is_dir, (base / rel).exists() or (base / rel).is_symlink())
-            for rel, is_dir in entries]
+def _lstat(path: Path) -> os.stat_result | None:
+    try:
+        return path.lstat()
+    except FileNotFoundError:
+        return None
+
+
+def _existing(path: Path, root: Path) -> bool:
+    """Whether a protected path exists; a symlink must resolve under the project root (a bind
+    follows it: one pointing outside would show its target inside the wall)."""
+    st = _lstat(path)
+    if st is None:
+        return False
+    if stat.S_ISLNK(st.st_mode) and not path.resolve().is_relative_to(root):
+        raise _refuse(path, "is a symlink out of the project")
+    return True
+
+
+def masks(base: Path, entries: tuple[tuple[str, bool], ...],
+          root: Path | None = None) -> list[Mask]:
+    root = root or base
+    return [Mask(base / rel, is_dir, _existing(base / rel, root)) for rel, is_dir in entries]
+
+
+def _gitdir(path: Path, root: Path) -> tuple[list[Path], list[Mask]]:
+    """A git directory the host runs git on: self-bound so it cannot be renamed or replaced,
+    its hooks, config and commondir masked. A gitfile (worktree, submodule) is ro (its git dir
+    is outside, not bound: git does not work inside); none at all is masked by an empty ro
+    directory, so no repository can appear there; a symlink fails closed."""
+    st = _lstat(path)
+    if st is None:
+        return [], [Mask(path, True, False)]
+    if stat.S_ISLNK(st.st_mode):
+        raise _refuse(path, "is a symlink")
+    if not stat.S_ISDIR(st.st_mode):
+        return [], [Mask(path, False, True)]
+    if not os.listdir(path):        # no repository (another live wall's placeholder): ro
+        return [], [Mask(path, True, True)]
+    found = masks(path, GIT_PROTECTED, root)
+    found.append(Mask(path / COMMONDIR, False, _existing(path / COMMONDIR, root),
+                      COMMONDIR_TEXT))
+    return [path], found
+
+
+def project_layout(root: Path) -> tuple[list[Path], list[Mask]]:
+    """(directories self-bound rw, in order; masks over them) for the project at `root`."""
+    binds = [root / rel for rel in SELF_BOUND]
+    found = masks(root, PROTECTED)
+    for gitdir in (root / ".git", root / SIDECAR):
+        b, m = _gitdir(gitdir, root)
+        binds += b
+        found += m
+    found += masks(root / ".harness", HARNESS_RO, root)
+    return binds, found
 
 
 def project_masks(root: Path) -> list[Mask]:
-    found = masks(root, PROTECTED)
-    git = root / ".git"
-    if git.is_dir() and not git.is_symlink():
-        found += masks(git, GIT_PROTECTED)
-    else:      # a gitfile is ro; no .git at all: a placeholder, so no repo with hooks appears
-        found.append(Mask(git, True, git.exists() or git.is_symlink()))
-    return found
+    return project_layout(root)[1]
 
 
 @dataclass
@@ -134,6 +219,7 @@ class Wall:
     rw: list[Path] = field(default_factory=list)          # extra rw binds (grants, later)
     cpu_list: tuple[int, ...] = ()       # taskset; default: 0..cpus-1
     symlinks: list[tuple[str, Path]] = field(default_factory=list)   # (target, link)
+    self_binds: list[Path] = field(default_factory=list)  # rw over themselves: no rename
     project_masks: list[Mask] = field(default_factory=list)
     config_masks: list[Mask] = field(default_factory=list)
 
@@ -172,6 +258,8 @@ class Wall:
             a += ["--symlink", target, str(link)]
         r = str(self.root)
         a += ["--bind", r, r]
+        for p in self.self_binds:                        # parents before the masks in them
+            a += ["--bind", str(p), str(p)]
         for m in self.project_masks:
             a += m.args()
         s, cd = str(self.sessions_dir), str(self.config_dir)
@@ -288,90 +376,198 @@ class Session:
             return []                  # closed already
         shared, self.shared_fd = self.shared_fd, None
         record_fd, self.record_fd = self.record_fd, None
-        return _end(self.record.parent, shared, record_fd)
+        return _end(self.wall.root, shared, record_fd)
 
 
-def _end(d: Path, shared: int, record_fd: int | None) -> list[Path]:
-    os.close(shared)
-    exclusive = _try_lock(d / LOCK_NAME, fcntl.LOCK_EX)
+def _end(root: Path, shared: int, record_fd: int | None) -> list[Path]:
+    """Release this session's locks, its record first: whoever ends last (gets the exclusive
+    lock) then finds every record free and cleans them all, this one included."""
     if record_fd is not None:
         os.close(record_fd)
-    if exclusive is None:
-        return []                      # another wall uses them: it removes them at its end
-    try:
-        return _sweep_locked(d)
-    finally:
-        os.close(exclusive)
+    os.close(shared)
+    with _dir(root, SESSIONS) as sfd:
+        exclusive = _lock_at(sfd, LOCK_NAME, fcntl.LOCK_EX)
+        if exclusive is None:
+            return []                  # another wall uses them: it removes them at its end
+        try:
+            return _sweep_locked(root, sfd)
+        finally:
+            os.close(exclusive)
 
 
 LOCK_NAME = "wall.lock"
+SESSIONS = ".harness/sessions"
+_DIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+_NEW_FILE = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC
 
 
 def lock_path(root: Path) -> Path:
     return sessions_dir(root) / LOCK_NAME
 
 
-def _try_lock(path: Path, op: int, block: bool = False) -> int | None:
-    """An fd holding `flock(op)` on `path`, or None if another holder conflicts."""
+def _open_dir(root: Path, rel: str | Path, create: bool = False) -> int:
+    """An fd of `root/rel`, reached from the (resolved) root one component at a time without
+    following any symlink; with `create`, missing directories are made on the way. A symlink
+    or a non-directory fails closed (WallError); a missing one raises FileNotFoundError."""
+    fd = os.open(root, _DIR_FLAGS)
+    here = root
     try:
-        fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_CLOEXEC, 0o600)
+        for name in Path(rel).parts:
+            here = here / name
+            if create:
+                with suppress(FileExistsError):
+                    os.mkdir(name, 0o755, dir_fd=fd)
+            try:
+                nxt = os.open(name, _DIR_FLAGS, dir_fd=fd)
+            except FileNotFoundError:
+                raise
+            except OSError:
+                raise _refuse(here, "is not a plain directory (a symlink?)") from None
+            os.close(fd)
+            fd = nxt
+    except BaseException:
+        os.close(fd)
+        raise
+    return fd
+
+
+@contextmanager
+def _dir(root: Path, rel: str | Path, create: bool = False) -> Iterator[int]:
+    fd = _open_dir(root, rel, create)
+    try:
+        yield fd
+    finally:
+        os.close(fd)
+
+
+def _lstat_at(fd: int, name: str) -> os.stat_result | None:
+    try:
+        return os.stat(name, dir_fd=fd, follow_symlinks=False)
     except FileNotFoundError:
         return None
+
+
+def _write_new(fd: int, name: str, data: bytes, where: Path) -> os.stat_result | None:
+    """Create `name` in the directory `fd` with `data` and return its stat, or None when a
+    regular file is there already; anything else there (a symlink) fails closed."""
     try:
-        fcntl.flock(fd, op | (0 if block else fcntl.LOCK_NB))
+        f = os.open(name, _NEW_FILE, 0o644, dir_fd=fd)
+    except FileExistsError:
+        st = _lstat_at(fd, name)
+        if st is not None and not stat.S_ISREG(st.st_mode):
+            raise _refuse(where / name, "is not a regular file (a symlink?)") from None
+        return None
+    try:
+        os.write(f, data)
+    finally:
+        os.close(f)
+    return os.stat(name, dir_fd=fd, follow_symlinks=False)
+
+
+def _lock_at(fd: int, name: str, op: int, block: bool = False) -> int | None:
+    """An fd holding `flock(op)` on `name` in the directory `fd`, or None if another holder
+    conflicts (or the file is gone); a symlink there fails with ELOOP, never followed."""
+    try:
+        lock = os.open(name, os.O_RDWR | os.O_CREAT | os.O_CLOEXEC | os.O_NOFOLLOW, 0o600,
+                       dir_fd=fd)
+    except FileNotFoundError:
+        return None
+    except OSError:
+        raise _refuse(Path(f"/proc/self/fd/{fd}").readlink() / name,
+                      "cannot be opened as a plain file (a symlink?)") from None
+    try:
+        fcntl.flock(lock, op | (0 if block else fcntl.LOCK_NB))
     except OSError as e:
-        os.close(fd)
+        os.close(lock)
         if e.errno in (errno.EWOULDBLOCK, errno.EAGAIN):
             return None
         raise
-    return fd
+    return lock
+
+
+def _try_lock(path: Path, op: int, block: bool = False) -> int | None:
+    """`_lock_at` by path (its last component is never followed)."""
+    try:
+        fd = os.open(path.parent, _DIR_FLAGS)
+    except FileNotFoundError:
+        return None
+    try:
+        return _lock_at(fd, path.name, op, block)
+    finally:
+        os.close(fd)
 
 
 def _identity(st: os.stat_result) -> list[int]:
     return [st.st_dev, st.st_ino, st.st_ctime_ns]
 
 
-def cleanup(record: Path) -> list[Path]:
-    """Remove each recorded placeholder that is still the very inode the wall created,
-    unchanged since (device, inode, ctime); return those on that inode that remain (written
-    to meanwhile: reported, never removed). The caller holds the exclusive lock."""
+def _read_record(fd: int, name: str) -> list[tuple[Path, list[int], int]]:
     try:
-        data = json.loads(record.read_text(encoding="utf-8"))
-        entries = [(Path(e["path"]), list(e["id"])) for e in data["placeholders"]]
+        f = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=fd)
+        with os.fdopen(f, encoding="utf-8") as stream:
+            data = json.load(stream)
+        return [(Path(e["path"]), list(e["id"]), int(e.get("size", 0)))
+                for e in data["placeholders"]]
     except (OSError, ValueError, KeyError, TypeError):
         return []
-    left: list[Path] = []
-    for p, ident in entries:
-        try:
-            st = p.lstat()
-        except OSError:
-            continue                    # already gone
-        here = _identity(st)
-        if here[:2] != ident[:2]:
-            continue                    # another inode: not ours (the owner made a new one)
-        if here == ident:               # untouched since the wall created it
+
+
+def _remove(root: Path, p: Path, ident: list[int], size: int) -> bool:
+    """Remove the placeholder `p` if it is still the very inode the wall created, unchanged
+    since (device, inode, ctime, size); its parent is reached without following symlinks.
+    Returns whether something of that inode remains there."""
+    try:
+        rel = p.parent.relative_to(root)
+        pfd = _open_dir(root, rel)
+    except (ValueError, OSError, WallError):
+        return False                    # not under the project, or its parent is gone/replaced
+    try:
+        st = _lstat_at(pfd, p.name)
+        if st is None or _identity(st)[:2] != ident[:2]:
+            return False                # gone, or another inode: not ours (the owner's own)
+        if _identity(st) == ident:      # untouched since the wall created it
             try:
-                if p.is_dir() and not p.is_symlink():
-                    p.rmdir()
-                elif p.is_file() and st.st_size == 0:
-                    p.unlink()
+                if stat.S_ISDIR(st.st_mode):
+                    os.rmdir(p.name, dir_fd=pfd)
+                elif stat.S_ISREG(st.st_mode) and st.st_size == size:
+                    os.unlink(p.name, dir_fd=pfd)
             except OSError:
                 pass
-        if p.exists() or p.is_symlink():
-            left.append(p)
-    if not left:
-        record.unlink(missing_ok=True)
-    return left
+        return _lstat_at(pfd, p.name) is not None
+    finally:
+        os.close(pfd)
 
 
-def _sweep_locked(d: Path) -> list[Path]:
+def cleanup(record: Path, root: Path | None = None) -> list[Path]:
+    """Remove each recorded placeholder that is still the very inode the wall created,
+    unchanged since; return those on that inode that remain (written to meanwhile: reported,
+    never removed). The caller holds the exclusive lock. `root` (default: the project of a
+    record under `.harness/sessions/`) bounds where anything is removed."""
+    root = root or record.parent.parent.parent
+    try:
+        dfd = _open_dir(root, record.parent.relative_to(root))
+    except (ValueError, OSError, WallError):
+        return []
+    try:
+        entries = _read_record(dfd, record.name)
+        left = [p for p, ident, size in entries if _remove(root, p, ident, size)]
+        if not left:
+            with suppress(FileNotFoundError):
+                os.unlink(record.name, dir_fd=dfd)
+        return left
+    finally:
+        os.close(dfd)
+
+
+def _sweep_locked(root: Path, sfd: int) -> list[Path]:
     left: list[Path] = []
-    for rec in sorted(d.glob("*.wall.json")):
-        fd = _try_lock(rec, fcntl.LOCK_EX)
+    d = sessions_dir(root)
+    for name in sorted(n for n in os.listdir(sfd) if n.endswith(".wall.json")):
+        fd = _lock_at(sfd, name, fcntl.LOCK_EX)
         if fd is None:
             continue                    # its session is live
         try:
-            left += cleanup(rec)
+            left += cleanup(d / name, root)
         finally:
             os.close(fd)
     return left
@@ -379,36 +575,76 @@ def _sweep_locked(d: Path) -> list[Path]:
 
 def sweep(root: Path) -> list[Path]:
     """Placeholders of sessions that ended without cleanup (the runner was killed); nothing
-    is touched while a walled session of the project is live."""
-    d = sessions_dir(root)
-    if not d.is_dir():
-        return []
-    exclusive = _try_lock(lock_path(root), fcntl.LOCK_EX)
-    if exclusive is None:
+    is touched while a walled session of the project is live. A planted symlink on the way
+    fails closed."""
+    root = root.resolve()
+    try:
+        sfd = _open_dir(root, SESSIONS)
+    except FileNotFoundError:
         return []
     try:
-        return _sweep_locked(d)
+        exclusive = _lock_at(sfd, LOCK_NAME, fcntl.LOCK_EX)
+        if exclusive is None:
+            return []
+        try:
+            return _sweep_locked(root, sfd)
+        finally:
+            os.close(exclusive)
     finally:
-        os.close(exclusive)
+        os.close(sfd)
 
 
-def _place(found: list[Mask], made: list[tuple[Path, list[int]]]) -> list[Mask]:
-    """Create the placeholder of each missing protected path (the mount point of its mask)
-    and add its identity to `made`; a path another wall created meanwhile is ro-bound."""
+def prepare(root: Path) -> None:
+    """Make (or check) the plain directories and `.gitignore`s the supervisor needs under the
+    project for the wall, never following a symlink; fail closed (WallError) before writing
+    anything through one. Called before the supervisor's first write under `.harness`."""
+    root = root.resolve()
+    for rel in HARNESS_DIRS:
+        os.close(_open_dir(root, rel, create=True))
+    # local state, never versioned (each config dir gets its own: its parent is masked)
+    for rel in (".harness/cache", ".harness/envs", SESSIONS):
+        with _dir(root, rel) as fd:
+            _write_new(fd, ".gitignore", b"*\n", root / rel)
+
+
+def harden_host_git(env: MutableMapping[str, str]) -> None:
+    """Add HOST_GIT_CONFIG to `env` (GIT_CONFIG_COUNT/KEY/VALUE, inherited by every git the
+    supervisor runs, and by the git of a submodule); idempotent."""
+    try:
+        n = int(env.get("GIT_CONFIG_COUNT", "0"))
+    except ValueError:
+        n = 0
+    have = {env.get(f"GIT_CONFIG_KEY_{i}") for i in range(n)}
+    for key, value in HOST_GIT_CONFIG:
+        if key not in have:
+            env[f"GIT_CONFIG_KEY_{n}"], env[f"GIT_CONFIG_VALUE_{n}"] = key, value
+            n += 1
+    env["GIT_CONFIG_COUNT"] = str(n)
+
+
+def _place(root: Path, found: list[Mask], made: list[tuple[Path, list[int], int]]) -> list[Mask]:
+    """Create the placeholder of each missing protected path (the mount point of its mask),
+    from a parent reached without following symlinks, and add its identity to `made`; a path
+    another wall created meanwhile is ro-bound."""
     out: list[Mask] = []
     for m in found:
         if m.exists:
             out.append(m)
             continue
-        try:
+        with _dir(root, m.path.parent.relative_to(root)) as pfd:
             if m.is_dir:
-                m.path.mkdir()
+                try:
+                    os.mkdir(m.path.name, 0o755, dir_fd=pfd)
+                except FileExistsError:
+                    st = None
+                else:
+                    st = os.stat(m.path.name, dir_fd=pfd, follow_symlinks=False)
             else:
-                os.close(os.open(m.path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644))
-        except FileExistsError:
-            out.append(Mask(m.path, m.is_dir, True))
+                st = _write_new(pfd, m.path.name, m.content, m.path)
+        if st is None:
+            out.append(Mask(m.path, m.is_dir, _existing(m.path, root), m.content))
             continue
-        made.append((m.path, _identity(m.path.lstat())))
+        made.append((m.path, _identity(st), len(m.content)))
         out.append(m)
     return out
 
@@ -419,7 +655,7 @@ def session_cpu_list(cpus: int) -> tuple[int, ...]:
 
 
 def sessions_dir(root: Path) -> Path:
-    return root / ".harness" / "sessions"
+    return root / SESSIONS
 
 
 def require_tools() -> None:
@@ -442,21 +678,20 @@ def open_session(project: Project, label: str, *, home: Path | None = None,
     _name, entry, free_floor = _registered(root)
     cpus = session_cpus(project, entry, free_floor)
 
+    prepare(root)
+    binds, found = project_layout(root)      # symlinks out of the project fail closed here
     sdir = sessions_dir(root)
     stamp = dt.datetime.now().strftime("%Y%m%d-%H%M%S-%f")
     config_dir = sdir / f"{stamp}-{label}"
-    config_dir.mkdir(parents=True)
-    for d in (root / ".harness" / "cache" / "pip", root / ".harness" / "cache" / "conda-pkgs",
-              root / ".harness" / "envs"):
-        d.mkdir(parents=True, exist_ok=True)
-    # local state, never versioned; the config dir has its own (its parent is masked inside)
-    for d in (root / ".harness" / "cache", root / ".harness" / "envs", sdir, config_dir):
-        if not (d / ".gitignore").exists():
-            (d / ".gitignore").write_text("*\n", encoding="utf-8")
     template = registry.home() / "wall" / "settings.json"     # never bound as a directory
     template.parent.mkdir(parents=True, exist_ok=True)
     template.write_text(json.dumps(SETTINGS, indent=2) + "\n", encoding="utf-8")
-    shutil.copyfile(template, config_dir / "settings.json")   # same content outside the wall
+    with _dir(root, SESSIONS) as sfd:
+        os.mkdir(config_dir.name, 0o700, dir_fd=sfd)
+    with _dir(root, Path(SESSIONS) / config_dir.name) as cfd:
+        _write_new(cfd, ".gitignore", b"*\n", config_dir)
+        # same content outside the wall (ro-bound over it inside)
+        _write_new(cfd, "settings.json", template.read_bytes(), config_dir)
 
     conda = home / "miniconda3"
     conda_root = conda if conda.is_dir() else None
@@ -480,23 +715,31 @@ def open_session(project: Project, label: str, *, home: Path | None = None,
         symlinks += b_links
 
     # live from here: no sweep removes a placeholder this session may rely on
-    shared = _try_lock(lock_path(root), fcntl.LOCK_SH, block=True)
     record = sdir / f"{config_dir.name}.wall.json"            # hidden by the tmpfs (D-013)
-    record_fd = _try_lock(record, fcntl.LOCK_EX)
-    assert shared is not None and record_fd is not None
-    made: list[tuple[Path, list[int]]] = []
+    with _dir(root, SESSIONS) as sfd:
+        shared = _lock_at(sfd, LOCK_NAME, fcntl.LOCK_SH, block=True)
+        record_fd = _lock_at(sfd, record.name, fcntl.LOCK_EX)
+    if shared is None or record_fd is None:
+        for fd in (shared, record_fd):
+            if fd is not None:
+                os.close(fd)
+        raise WallError(f"sandbox: could not lock {sdir} (removed meanwhile?); "
+                        "no walled session starts")
+    made: list[tuple[Path, list[int], int]] = []
 
-    def write_record() -> None:
-        record.write_text(json.dumps({"pid": os.getpid(), "placeholders": [
-            {"path": str(p), "id": ident} for p, ident in made]}), encoding="utf-8")
+    def write_record() -> None:        # through the locked fd: no path is followed
+        data = json.dumps({"pid": os.getpid(), "placeholders": [
+            {"path": str(p), "id": ident, "size": size} for p, ident, size in made]})
+        os.ftruncate(record_fd, 0)
+        os.pwrite(record_fd, data.encode(), 0)
 
     try:
-        pmasks = _place(project_masks(root), made)
-        cmasks = _place(masks(config_dir, CONFIG_PROTECTED), made)
+        pmasks = _place(root, found, made)
+        cmasks = _place(root, masks(config_dir, CONFIG_PROTECTED), made)
         write_record()
     except BaseException:
         write_record()
-        _end(sdir, shared, record_fd)     # what was created is removed again
+        _end(root, shared, record_fd)     # what was created is removed again
         raise
     cpu_list = session_cpu_list(cpus)
     cpus = len(cpu_list)
@@ -504,10 +747,10 @@ def open_session(project: Project, label: str, *, home: Path | None = None,
                 template=template, cpus=cpus,
                 env=wall_env(root, home, config_dir, cpus, parent),
                 gpu=bool(entry.get("gpu", False)), conda=conda_root, ro=ro,
-                symlinks=symlinks, project_masks=pmasks, config_masks=cmasks,
-                cpu_list=cpu_list)
+                symlinks=symlinks, self_binds=binds, project_masks=pmasks,
+                config_masks=cmasks, cpu_list=cpu_list)
     return Session(wall=wall, token=token, record=record, label=label,
-                   placeholders=[p for p, _ in made], shared_fd=shared, record_fd=record_fd)
+                   placeholders=[p for p, _, _ in made], shared_fd=shared, record_fd=record_fd)
 
 
 def run(session: Session, inner: list[str], scope: bool = False,
