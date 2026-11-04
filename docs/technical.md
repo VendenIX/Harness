@@ -456,14 +456,24 @@ live.
 
 ### 9.3 Isolation
 
-Isolation is opt-in per project (D-015). By default (`sandbox: false` in
-`.harness/project.yaml`), `runner` starts `claude -p ... --permission-mode <mode>` (default
+Isolation is opt-in per project (D-015). The switch is the project's `sandbox` flag in the
+owner's registry (`registry.sandbox_on`, read once per `Project` as `Project.sandbox`; set by
+`harness sandbox <project> on|off`, which refuses with `HARNESS_RUN` set and writes nothing;
+D-016); a `sandbox` key in `.harness/project.yaml` is dropped at load with one line on stderr.
+`registry.resolve` is the one lookup of a project (name or path) and returns every entry for
+its resolved root; `sandbox_on` is on if any is on, `register` refuses a root registered under
+another name and `registry.single` (used by `set_sandbox` and the command) refuses a root
+registered twice, writing nothing. `registry.load` reads a missing file, an empty file or
+`projects:` with no value as no projects; invalid YAML or shape is one `FileFormatError` line.
+`Project.sandbox` raises it; `runner.load_graph` then reads the graph the walled way (no
+symlink followed, regular file only), while `run` and `claude_session` stop.
+By default (no registry entry, no flag, or off), `runner` starts `claude -p ... --permission-mode <mode>` (default
 `auto`, from `runner.PERMISSION_MODES`) as a plain child process with the owner's environment
 plus `HARNESS_RUN=1`, the owner's Claude Code configuration and credential, and no CPU cap of
 its own: it can read and write what the owner can, within its permission mode and the
 PreToolUse guard.
 
-With `sandbox: true`, every session `runner.claude_session` starts (those of `harness run` and
+With the switch on, every session `runner.claude_session` starts (those of `harness run` and
 the planning sessions of `harness objective new`) goes through `harness/sandbox.py`:
 
 - `open_session` reads the token (`~/.harness/secrets/claude-oauth-token`, one-line error when
@@ -493,7 +503,7 @@ the planning sessions of `harness objective new`) goes through `harness/sandbox.
   lock is free (no other walled session of the project live; else the last one to end does),
   and any left is logged; a run killed outright is swept at its next session (`sandbox.sweep`,
   which skips records whose lock is held). The log gives the command that resumes each
-  session. With `sandbox: false` none of this runs: no handler, no lock (D-015).
+  session. With the switch off none of this runs: no handler, no lock (D-015).
 
 `n` is the project's `cpus` in the owner's registry, capped at `nproc - free_cpus`. Tests run
 real bwrap with ordinary commands (`tests/test_sandbox.py`): other projects, `~/.ssh`,
@@ -578,9 +588,9 @@ that a session writing only hidden memory still counts as progress.
 
 - **No cross-project leases.** The GPU/CPU leases shared across projects and the path grants
   (milestone M2, `docs/design.md` sections 6, 12, 13.8) are not implemented. Without
-  `sandbox: true` an unattended session has no CPU cap of its own (gates only, 5.3).
+  the sandbox switch an unattended session has no CPU cap of its own (gates only, 5.3).
 - **Sandbox v1: implemented, opt-in, not yet tried with Claude Code.** The wall of 9.3 follows
-  `docs/design.md` 13 (decision notes D-001 to D-015, research `docs/research/sandbox.md`,
+  `docs/design.md` 13 (decision notes D-001 to D-017, research `docs/research/sandbox.md`,
   experiment EXP-001). The one live `claude -p` check (D-005) has not been spent: whether
   Claude Code starts inside this exact wall, the setup-token there, an empty `.mcp.json`
   placeholder, and the resume command outside the wall are unverified.

@@ -12,15 +12,15 @@ import pytest
 import yaml
 from typer.testing import CliRunner
 
-from harness import cli, dash, sandbox
+from harness import cli, dash, registry, sandbox
 from harness import project as proj
 
 SECRET = "-----BEGIN OPENSSH PRIVATE KEY----- b3BlbnNzaC1rZXktdjEAAAAA"
 
 
 def walled(p: proj.Project) -> proj.Project:
-    config = p.root / ".harness" / "project.yaml"
-    config.write_text(config.read_text() + "sandbox: true\n")
+    registry.register(p.config.name, p.root)
+    registry.set_sandbox(p.config.name, True)
     return proj.load(p.root)
 
 
@@ -90,7 +90,7 @@ def test_default_dash_unchanged(project: proj.Project, tmp_path: Path) -> None:
     """Sandbox off: the board as before (the graph loader of harness/tasks, symlinks
     followed as they always were)."""
     write_graph(project)
-    assert project.config.sandbox is False
+    assert project.sandbox is False
     assert "o1  0/1 done" in dash.board(project, 60)
     target = tmp_path / "graph.yaml"
     target.write_text(project.graph.read_text())

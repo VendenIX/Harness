@@ -34,6 +34,10 @@ by component with `O_NOFOLLOW` from the project root, every file is opened with 
 write. The project files it reads (the task graph, `read_project_file`) are reached the same
 way, regular files only, and their errors quote nothing of them. A protected path that is a
 symlink, wherever it points, fails closed too.
+
+Whether a project uses the wall at all is its owner's switch in the registry
+(`registry.sandbox_on`, set by `harness sandbox <project> on|off`, D-016), read as
+`Project.sandbox`; never a project file, which a session could edit.
 """
 
 from __future__ import annotations
@@ -80,8 +84,9 @@ COMMONDIR = "commondir"
 COMMONDIR_TEXT = b".\n"
 # the sidecar repository of harness/visibility.py: the host runs git on it too
 SIDECAR = Path(".harness") / "git"
-# under .harness: written by the supervisor during a session (runs/), or deciding the wall
-# itself (project.yaml: `sandbox`, `path_prepend`): read-only inside
+# under .harness: written by the supervisor during a session (runs/), or shaping what the
+# wall runs (project.yaml: `path_prepend`, `free_cpus`; the switch itself is in the owner's
+# registry, D-016): read-only inside
 HARNESS_RO: tuple[tuple[str, bool], ...] = (("runs", True), ("project.yaml", False))
 # plain directories the supervisor makes (and may write) under the project for the wall
 HARNESS_DIRS = (".harness", ".harness/sessions", ".harness/cache", ".harness/cache/pip",
@@ -309,16 +314,6 @@ def wall_env(root: Path, home: Path, config_dir: Path, cpus: int,
         **dict.fromkeys(compute.THREAD_VARS, str(cpus)),
     }
     return env
-
-
-def _registered(root: Path) -> tuple[str | None, dict[str, Any], int]:
-    """(name, entry, free_cpus floor) of this project in the owner's registry."""
-    data = registry.load()
-    free = int(data.get("defaults", {}).get("free_cpus", 4))
-    for name, entry in data.get("projects", {}).items():
-        if isinstance(entry, dict) and Path(str(entry.get("path", ""))).resolve() == root:
-            return str(name), entry, free
-    return None, {}, free
 
 
 def session_cpus(project: Project, entry: Mapping[str, Any], free_floor: int) -> int:
@@ -624,7 +619,7 @@ def harden_host_git(env: MutableMapping[str, str]) -> None:
     are appended after any owner-set GIT_CONFIG_KEY_i, and, when the owner set
     GIT_CONFIG_PARAMETERS, at its end too (the owner's other entries are kept). Idempotent:
     nothing is added when the last entries are ours already. Only called for a walled run
-    (`sandbox: true`); the default leaves os.environ alone."""
+    (`Project.sandbox`, the registry switch); the default leaves os.environ alone."""
     try:
         n = max(int(env.get("GIT_CONFIG_COUNT", "0")), 0)
     except ValueError:
@@ -748,7 +743,7 @@ def open_session(project: Project, label: str, *, home: Path | None = None,
     root = project.root.resolve()
     home = (home or Path.home()).resolve()
     parent = os.environ if parent_env is None else parent_env
-    _name, entry, free_floor = _registered(root)
+    _name, entry, free_floor = registry.entry(root)
     cpus = session_cpus(project, entry, free_floor)
 
     prepare(root)

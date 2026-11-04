@@ -3,7 +3,7 @@ reached, blocked on the owner, out of time or out of sessions.
 
 This is the single-project core of the supervisor (docs/design.md, section 6), without the
 leases of M2: each session is `claude -p "/objective --auto <objective>"`, started inside the
-sandbox wall of `harness.sandbox` when the project sets `sandbox: true` (docs/design.md,
+sandbox wall of `harness.sandbox` when the owner's registry turns it on (D-016; docs/design.md,
 section 13; D-015); when it stops, the runner
 reads the graph and git to decide whether to start a fresh one. A session that changes nothing
 twice in a row stops the run (no endless loop).
@@ -100,11 +100,24 @@ def why_stop(graph: Graph, objective: str) -> str | None:
     return f"nothing can move: waiting on the owner or blocked ({', '.join(waiting) or '-'})"
 
 
+def _reads_walled(project: Project) -> bool:
+    """Whether host-side reads of this project's files take the walled path (no symlink
+    followed, regular files only). The registry switch (`Project.sandbox`) decides; when the
+    registry cannot be read (errors.FileFormatError) reads take the walled path anyway: fail
+    closed for a walled project, still readable for every other one (a regular graph file reads
+    the same either way). Starting a session does not fall back: `run` and `claude_session`
+    read `Project.sandbox` itself, so a broken registry stops them in one line."""
+    try:
+        return project.sandbox
+    except errors.FileFormatError:
+        return True
+
+
 def graph_text(project: Project) -> str:
-    """The graph file's text. In walled mode (`sandbox: true`) a session could have replaced
+    """The graph file's text. In walled mode (`_reads_walled`) a session could have replaced
     it by a symlink, FIFO or device: it is read without following any symlink, regular file
     only, failing closed in one line (sandbox.read_project_file)."""
-    if not project.config.sandbox:
+    if not _reads_walled(project):
         return project.graph.read_text(encoding="utf-8")
     rel = project.graph.relative_to(project.root)
     data = sandbox.read_project_file(project.root, rel)
@@ -122,7 +135,7 @@ def load_graph(project: Project, details: bool = False) -> Graph:
     the project's own file, never a target a session pointed it to. An invalid file is then
     one line that quotes nothing of it, unless `details` (the owner's diagnostic commands,
     `harness task check`): the detailed FileFormatError, quoting only that project file."""
-    if not project.config.sandbox:
+    if not _reads_walled(project):
         return g.load_graph(project)
     text = graph_text(project)
     rel = project.graph.relative_to(project.root)
@@ -191,14 +204,14 @@ def claude_session(project: Project, text: str, label: str, permission_mode: str
                    model: str | None, timeout_s: int, narrate: bool = True) -> dict[str, object]:
     """One fresh `claude -p` session, narrated live, its transcript in .harness/runs/; returns
     its final `result` event (or an error) with the last subscription quota seen. With
-    `sandbox: true` in the project's configuration (D-015) the session runs inside the bwrap
+    the sandbox switch on in the owner's registry (D-015, D-016) the session runs inside the bwrap
     wall and the result also holds the command that resumes it; otherwise it is a plain child
     with the owner's environment and login. Claude Code stops the session itself at the
     per-session budget (`--max-budget-usd`); the runner kills it above the hard quota
     threshold."""
     budget = project.config.budget
     claude = "claude"
-    if project.config.sandbox:
+    if project.sandbox:
         sandbox.require_tools()
         claude = shutil.which("claude") or ""
         if not claude:
@@ -206,7 +219,7 @@ def claude_session(project: Project, text: str, label: str, permission_mode: str
         _walled_preflight(project)
     d = runs_dir(project)
     d.mkdir(parents=True, exist_ok=True)
-    if project.config.sandbox:
+    if project.sandbox:
         for stale in sandbox.sweep(project.root):   # a run killed before it could clean up
             _log(project, f"placeholder left by an earlier session, not removed: {stale}")
     stamp = dt.datetime.now().strftime("%Y%m%d-%H%M%S")
@@ -215,7 +228,7 @@ def claude_session(project: Project, text: str, label: str, permission_mode: str
             "--verbose", "--permission-mode", permission_mode,
             "--name", f"harness:{project.config.name}:{label}",
             "--max-budget-usd", f"{budget.session_usd_max:g}"]
-    if project.config.sandbox:
+    if project.sandbox:
         argv += sandbox.CLAUDE_FLAGS
     if model:
         argv += ["--model", model]
@@ -252,7 +265,7 @@ def claude_session(project: Project, text: str, label: str, permission_mode: str
                 break
         proc.wait()
 
-    if not project.config.sandbox:
+    if not project.sandbox:
         with transcript.open("w", encoding="utf-8") as out:
             # HARNESS_RUN: the project's hooks know the runner starts the next session itself
             proc = subprocess.Popen(argv, cwd=project.root, stdout=subprocess.PIPE,
@@ -340,7 +353,7 @@ def with_overrides(project: Project, cfg: RunConfig) -> Project:
 def run(project: Project, cfg: RunConfig) -> int:
     project = with_overrides(project, cfg)
     budget = project.config.budget
-    if project.config.sandbox:          # no token, no run: one line, before anything starts
+    if project.sandbox:          # no token, no run: one line, before anything starts
         sandbox.read_token()
         sandbox.require_tools()
         _walled_preflight(project)

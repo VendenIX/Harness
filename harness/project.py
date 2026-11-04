@@ -3,13 +3,15 @@ paths every command agrees on."""
 
 from __future__ import annotations
 
+import sys
 from dataclasses import dataclass
+from functools import cached_property
 from pathlib import Path
 from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
-from harness import errors
+from harness import errors, registry
 
 CONFIG = Path(".harness") / "project.yaml"
 
@@ -81,9 +83,6 @@ class ProjectConfig(_Model):
         default_factory=lambda: ["implementer", "researcher", "experimenter"])
     path_prepend: list[str] = Field(default_factory=list)   # e.g. a conda env's bin/
     max_parallel: int = Field(2, ge=1, le=8)
-    # D-015: unattended sessions run inside the bwrap wall (harness/sandbox.py) only when set;
-    # off, `harness run` starts `claude -p` as a plain child with the owner's login
-    sandbox: bool = False
     git: GitConfig = Field(default_factory=GitConfig)
     compute: ComputeConfig = Field(default_factory=ComputeConfig)
     budget: BudgetConfig = Field(default_factory=BudgetConfig)
@@ -116,6 +115,16 @@ class Project:
     def roles(self) -> set[str]:
         return set(BUILTIN_ROLES) | set(self.config.roles)
 
+    @cached_property
+    def sandbox(self) -> bool:
+        """D-016: whether unattended sessions run inside the bwrap wall (harness/sandbox.py),
+        from the owner's registry only (`harness sandbox <project> on|off`), never from a
+        project file a session could edit. Read once per Project (a run decides at its start);
+        off or unregistered: `harness run` starts `claude -p` as a plain child (D-015).
+        Several entries for the root: on if any is on. A registry that cannot be read raises
+        errors.FileFormatError (one line), never reads as off."""
+        return registry.sandbox_on(self.root)
+
     def rel(self, path: Path) -> str:
         return str(path.relative_to(self.root)) if path.is_relative_to(self.root) else str(path)
 
@@ -132,6 +141,11 @@ def find_root(start: Path | None = None) -> Path:
 def load(start: Path | None = None) -> Project:
     root = find_root(start)
     data = errors.load_yaml(root / CONFIG, str(CONFIG)) or {}
+    if isinstance(data, dict) and "sandbox" in data:
+        # D-016: the switch moved to the owner's registry; the old field changes nothing
+        del data["sandbox"]
+        print(f"harness: `sandbox` in {CONFIG} is ignored; the owner sets it with "
+              "`harness sandbox <project> on|off` (D-016)", file=sys.stderr)
     try:
         return Project(root, ProjectConfig.model_validate(data))
     except ValidationError as e:

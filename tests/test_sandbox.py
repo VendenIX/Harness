@@ -21,7 +21,7 @@ from pathlib import Path
 
 import pytest
 
-from harness import compute, sandbox, scaffold
+from harness import compute, registry, sandbox, scaffold
 from harness import project as proj
 from tests.conftest import git
 
@@ -158,12 +158,197 @@ def test_missing_token_is_a_one_line_error(demo: proj.Project, _token: Path) -> 
     assert not sandbox.sessions_dir(demo.root).exists()      # nothing prepared
 
 
+# --- the switch (D-016): the owner's registry, never a project file -------------------------
+
+
+def test_project_yaml_cannot_change_the_switch(demo: proj.Project,
+                                               capsys: pytest.CaptureFixture[str]) -> None:
+    """A session can edit .harness/project.yaml: `sandbox: true` there turns nothing on and
+    `sandbox: false` turns nothing off; the field is ignored with one line on stderr."""
+    config = demo.root / ".harness" / "project.yaml"
+    text = config.read_text()
+    config.write_text(text + "sandbox: true\n")
+    assert proj.load(demo.root).sandbox is False                 # unregistered
+    registry.register("demo", demo.root)
+    assert proj.load(demo.root).sandbox is False                 # registered, no flag
+    err = capsys.readouterr().err
+    assert err.count("\n") == 2 and "ignored" in err and "harness sandbox" in err
+    registry.set_sandbox("demo", True)
+    config.write_text(text + "sandbox: false\n")
+    assert proj.load(demo.root).sandbox is True
+    assert "ignored" in capsys.readouterr().err
+    config.write_text(text)
+    assert proj.load(demo.root).sandbox is True and not capsys.readouterr().err
+
+
+def test_switch_default_is_off(demo: proj.Project) -> None:
+    """D-015: no registry, no entry, an entry without the flag, or `off`: no wall."""
+    assert not registry.path().exists() and demo.sandbox is False
+    registry.register("demo", demo.root)
+    assert proj.load(demo.root).sandbox is False
+    registry.set_sandbox("demo", True)
+    registry.set_sandbox("demo", False)
+    assert proj.load(demo.root).sandbox is False
+    assert registry.load()["projects"]["demo"]["sandbox"] is False
+
+
+def test_switch_command_sets_the_registry(demo: proj.Project,
+                                          monkeypatch: pytest.MonkeyPatch) -> None:
+    from typer.testing import CliRunner
+
+    from harness import cli
+    monkeypatch.delenv("HARNESS_RUN", raising=False)
+    run = CliRunner().invoke
+    res = run(cli.app, ["sandbox", "demo", "on"])
+    assert res.exit_code == 1 and "not in" in res.output and not registry.path().exists()
+    registry.register("demo", demo.root)
+    res = run(cli.app, ["sandbox", "demo", "on"])
+    assert res.exit_code == 0 and proj.load(demo.root).sandbox is True
+    res = run(cli.app, ["sandbox", str(demo.root), "off"])          # by path
+    assert res.exit_code == 0 and proj.load(demo.root).sandbox is False
+    assert run(cli.app, ["sandbox", "demo"]).output.strip() == "demo: sandbox off"
+    before = registry.path().read_bytes()
+    res = run(cli.app, ["sandbox", "demo", "maybe"])
+    assert res.exit_code == 2 and registry.path().read_bytes() == before
+
+
+@pytest.mark.parametrize("registered", [False, True])
+def test_switch_command_refuses_inside_a_run(demo: proj.Project, registered: bool,
+                                             monkeypatch: pytest.MonkeyPatch) -> None:
+    """With HARNESS_RUN set (any session `harness run` starts) the command fails and writes
+    nothing, whatever it was asked."""
+    from typer.testing import CliRunner
+
+    from harness import cli
+    if registered:
+        registry.register("demo", demo.root)
+    before = registry.path().read_bytes() if registered else None
+    monkeypatch.setenv("HARNESS_RUN", "1")
+    for argv in (["sandbox", "demo", "off"], ["sandbox", "demo", "on"],
+                 ["sandbox", str(demo.root), "off"]):
+        res = CliRunner().invoke(cli.app, argv)
+        assert res.exit_code == 1 and "refused" in res.output
+        assert (registry.path().read_bytes() if registered else registry.path().exists()) \
+            == (before if registered else False)
+    assert proj.load(demo.root).sandbox is False
+
+
+def _write_registry(text: str) -> None:
+    registry.path().parent.mkdir(parents=True, exist_ok=True)
+    registry.path().write_text(text)
+
+
+def test_register_refuses_a_root_under_another_name(demo: proj.Project) -> None:
+    """Review r1 item 1: a re-init under another name no longer creates a second entry for the
+    same root (two entries could disagree on the switch)."""
+    assert registry.register("old", demo.root) is True
+    assert registry.register("old", demo.root) is False             # same name: no-op
+    before = registry.path().read_bytes()
+    with pytest.raises(registry.RegistryError) as e:
+        registry.register("new", demo.root / ".." / "demo")          # same root, other spelling
+    assert "\n" not in str(e.value) and "old" in str(e.value)
+    assert registry.path().read_bytes() == before
+    from typer.testing import CliRunner
+
+    from harness import cli
+    res = CliRunner().invoke(cli.app, ["init", str(demo.root), "--name", "new",
+                                       "--visibility", "tracked"])
+    assert res.exit_code == 1 and "already registered" in res.output
+    assert registry.path().read_bytes() == before
+
+
+def test_duplicate_entries_fail_closed(demo: proj.Project,
+                                       monkeypatch: pytest.MonkeyPatch) -> None:
+    """Review r1 item 1, its exact reproduction: `old` and `new` both point at the root,
+    `harness sandbox new on` used to print "sandbox on" while the run stayed unwalled. Now the
+    command refuses (naming both entries, writing nothing) and any entry on turns the wall on."""
+    from typer.testing import CliRunner
+
+    from harness import cli
+    monkeypatch.delenv("HARNESS_RUN", raising=False)
+    _write_registry(f"projects:\n  old: {{path: {demo.root}}}\n"
+                    f"  new: {{path: {demo.root}/}}\n")          # written before the refusal
+    before = registry.path().read_bytes()
+    for argv in (["sandbox", "new", "on"], ["sandbox", "old", "on"],
+                 ["sandbox", str(demo.root), "off"], ["sandbox", "new"]):
+        res = CliRunner().invoke(cli.app, argv)
+        assert res.exit_code == 1, argv
+        line = res.output.strip()
+        assert "\n" not in line and "old" in line and "new" in line and "2 times" in line
+        assert registry.path().read_bytes() == before
+    with pytest.raises(registry.RegistryError):
+        registry.set_sandbox("new", True)
+    assert registry.path().read_bytes() == before
+    assert proj.load(demo.root).sandbox is False
+    for on in ("old", "new"):                      # either entry on: walled
+        _write_registry(f"projects:\n  old: {{path: {demo.root}, sandbox: {on == 'old'}}}\n"
+                        f"  new: {{path: {demo.root}, sandbox: {on == 'new'}}}\n")
+        assert proj.load(demo.root).sandbox is True
+        assert registry.entry(demo.root)[1]["sandbox"] is True
+
+
+def test_registry_load_tolerates_empty_and_null(demo: proj.Project) -> None:
+    for text in ("", "projects:\n", "defaults:\nprojects:\n", "# nothing\n"):
+        _write_registry(text)
+        data = registry.load()
+        assert data["projects"] == {} and data["defaults"]["free_cpus"] == 4
+        assert proj.load(demo.root).sandbox is False
+    assert registry.register("demo", demo.root) and registry.sandbox_on(demo.root) is False
+
+
+@pytest.mark.parametrize("text", ["projects: [\n", "projects: [a, b]\n", "- a\n",
+                                  "defaults: 3\n"])
+def test_corrupt_registry_is_one_line_and_fails_closed(demo: proj.Project, text: str,
+                                                       _token: Path) -> None:
+    """Review r1 item 2: a broken registry is one FileFormatError line, never read as `off`.
+    Graph reads take the walled path (no symlink followed) and still read a regular file, so
+    `harness task status` works for every project; `harness run` stops in one line."""
+    from harness import errors, runner
+    _write_registry(text)
+    with pytest.raises(errors.FileFormatError) as e:
+        registry.load()
+    assert "\n" not in str(e.value) and str(registry.path()) in str(e.value)
+    with pytest.raises(errors.FileFormatError):
+        proj.load(demo.root).sandbox                                      # noqa: B018
+    assert runner.load_graph(proj.load(demo.root)).tasks == []
+    env = {**os.environ, "HARNESS_HOME": str(_token.parent.parent)}
+    env.pop("HARNESS_RUN", None)
+    status = subprocess.run([sys.executable, "-m", "harness.cli", "task", "status"],
+                            cwd=demo.root, capture_output=True, text=True, env=env,
+                            timeout=60, check=False)
+    assert status.returncode == 0 and "Traceback" not in status.stderr + status.stdout
+    demo.graph.write_text("version: 1\nobjectives: [{id: o1, goal: g, status: active}]\n"
+                          "tasks: [{id: a, objective: o1, title: a, goal: a, "
+                          "agent: implementer, files: [a]}]\n")
+    done = subprocess.run([sys.executable, "-m", "harness.cli", "run", "--max-sessions", "1"],
+                          cwd=demo.root, capture_output=True, text=True, env=env, timeout=60,
+                          check=False)
+    err = done.stderr.strip()
+    assert done.returncode != 0 and "Traceback" not in err
+    assert len(err.splitlines()) == 1 and "projects.yaml" in err
+
+
+def test_corrupt_registry_graph_read_never_follows_a_symlink(demo: proj.Project,
+                                                             tmp_path: Path) -> None:
+    """Fail closed for a walled project whose registry entry cannot be read: a graph.yaml a
+    session replaced by a symlink is not followed."""
+    from harness import runner
+    secret = tmp_path / "secret.txt"
+    secret.write_text("-----BEGIN OPENSSH PRIVATE KEY-----\n")
+    demo.graph.unlink()
+    demo.graph.symlink_to(secret)
+    _write_registry("projects: [\n")
+    with pytest.raises(sandbox.WallError) as e:
+        runner.load_graph(proj.load(demo.root), details=True)
+    assert "PRIVATE KEY" not in str(e.value)
+
+
 def test_cli_run_without_token_prints_one_line_no_traceback(demo: proj.Project,
                                                             _token: Path) -> None:
     _token.unlink()
-    config = demo.root / ".harness" / "project.yaml"
-    config.write_text(config.read_text() + "sandbox: true\n")      # D-015: opt-in
-    assert proj.load(demo.root).config.sandbox is True
+    registry.register("demo", demo.root)
+    registry.set_sandbox("demo", True)                          # D-015, D-016: opt-in
+    assert proj.load(demo.root).sandbox is True
     graph = demo.graph
     graph.write_text("version: 1\nobjectives: [{id: o1, goal: g, status: active}]\n"
                      "tasks: [{id: a, objective: o1, title: a, goal: a, agent: implementer, "

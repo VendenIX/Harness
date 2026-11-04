@@ -13,7 +13,7 @@ import pytest
 import yaml
 
 from harness import project as proj
-from harness import runner, sandbox
+from harness import registry, runner, sandbox
 from harness.tasks.model import load
 from tests.conftest import git
 
@@ -39,9 +39,9 @@ def _wall(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 def walled(p: proj.Project) -> proj.Project:
-    """The project with `sandbox: true` in its configuration (D-015)."""
-    config = p.root / ".harness" / "project.yaml"
-    config.write_text(config.read_text() + "sandbox: true\n")
+    """The project with its sandbox switch on in the owner's registry (D-015, D-016)."""
+    registry.register(p.config.name, p.root)
+    registry.set_sandbox(p.config.name, True)
     return proj.load(p.root)
 
 
@@ -290,6 +290,26 @@ def test_run_without_token_stops_before_any_session(project: proj.Project,
     assert not (project.root / ".harness" / "sessions").exists()
 
 
+@pytest.mark.parametrize("yaml_says", ["true", "false"])
+def test_project_yaml_does_not_decide_the_wall(project: proj.Project, tmp_path: Path,
+                                               monkeypatch: pytest.MonkeyPatch,
+                                               yaml_says: str) -> None:
+    """D-016: whatever .harness/project.yaml says, the run is walled exactly when the owner's
+    registry says so (here: no token, so a walled run stops before any session)."""
+    graph(project, [t("a")])
+    config = project.root / ".harness" / "project.yaml"
+    config.write_text(config.read_text() + f"sandbox: {yaml_says}\n")
+    (tmp_path / "harness-home" / "secrets" / "claude-oauth-token").unlink()
+    fake_claude(tmp_path / "bin", "echo '{\"type\":\"result\",\"subtype\":\"success\"}'\n")
+    monkeypatch.setenv("PATH", f"{tmp_path / 'bin'}{os.pathsep}{os.environ['PATH']}")
+    plain = proj.load(project.root)
+    assert plain.sandbox is False
+    runner.run(plain, runner.RunConfig("o1", None, 1, "auto", None, 60))   # plain child
+    assert "s1" in (runner.runs_dir(plain) / "log.md").read_text()
+    with pytest.raises(SystemExit, match="no token for unattended sessions"):
+        runner.run(walled(project), runner.RunConfig("o1", None, 1, "auto", None, 60))
+
+
 def test_planted_harness_symlink_stops_a_walled_run_before_any_write(
         project: proj.Project, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """`.harness` replaced by a symlink to a sibling project: the run and the session fail
@@ -323,7 +343,6 @@ def test_walled_preflight_hardens_the_supervisors_git(project: proj.Project) -> 
 def test_session_killed_by_the_runner_leaves_no_placeholder(
         project: proj.Project, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     project = walled(project)
-    git(project.root, "commit", "-qam", "sandbox on")
     status = git(project.root, "status", "--porcelain")
     fake_claude(tmp_path / "bin", "echo '{}'; sleep 1.5; echo '{}'; sleep 4243\n")
     monkeypatch.setenv("PATH", f"{tmp_path / 'bin'}{os.pathsep}{os.environ['PATH']}")
@@ -501,7 +520,7 @@ def test_default_run_leaves_the_environment_unchanged(project: proj.Project, tmp
                                                       monkeypatch: pytest.MonkeyPatch) -> None:
     """With the sandbox off, harden_host_git is never called: os.environ stays as it was
     (review r3, item 3)."""
-    assert project.config.sandbox is False
+    assert project.sandbox is False
     graph(project, [t("a")])
     fake_claude(tmp_path / "bin", "echo '{\"type\":\"result\",\"subtype\":\"success\"}'\n")
     monkeypatch.setenv("PATH", f"{tmp_path / 'bin'}{os.pathsep}{os.environ['PATH']}")
@@ -515,8 +534,8 @@ def test_default_run_leaves_the_environment_unchanged(project: proj.Project, tmp
 
 def test_default_session_is_a_plain_claude_child(project: proj.Project, tmp_path: Path,
                                                  monkeypatch: pytest.MonkeyPatch) -> None:
-    """D-015: without `sandbox: true`, no wall, no token: the session as before."""
-    assert project.config.sandbox is False
+    """D-015: with the switch off, no wall, no token: the session as before."""
+    assert project.sandbox is False
     (tmp_path / "harness-home" / "secrets" / "claude-oauth-token").unlink()
     graph(project, [t("a")])
     out = tmp_path / "seen"
@@ -546,7 +565,7 @@ def test_default_session_is_a_plain_claude_child(project: proj.Project, tmp_path
 
 def test_default_session_installs_no_signal_handler(project: proj.Project, tmp_path: Path,
                                                     monkeypatch: pytest.MonkeyPatch) -> None:
-    """D-015: `sandbox: false` is exactly the previous path: no SIGTERM handler, no wall."""
+    """D-015: the switch off is exactly the previous path: no SIGTERM handler, no wall."""
     import signal
 
     fake_claude(tmp_path / "bin", "kill -0 $PPID; echo '{\"type\":\"result\","
@@ -582,7 +601,6 @@ def test_sigterm_during_wall_cleanup_is_held_until_it_ends(
     import signal
 
     project = walled(project)
-    git(project.root, "commit", "-qam", "sandbox on")
     fake_claude(tmp_path / "bin", "echo '{\"type\":\"result\",\"subtype\":\"success\","
                 "\"is_error\":false}'\n")
     monkeypatch.setenv("PATH", f"{tmp_path / 'bin'}{os.pathsep}{os.environ['PATH']}")

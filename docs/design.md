@@ -154,6 +154,7 @@ projects:
   project-a:
     path: ~/Documents/P_R_O_J_E_C_T_S/project-a
     priority: 1
+    sandbox: true              # bwrap wall for unattended sessions (13, D-016); default off
     windows:
       - days: mon-fri
         from: "20:00"
@@ -464,11 +465,21 @@ D-015) on the basis of [`docs/research/sandbox.md`](research/sandbox.md) (cited 
 `harness/runner.py` (`docs/technical.md` 9.3), except the live check (13.6) and the grants
 (13.8).
 
-**Opt-in per project (D-015).** The wall is used only when the project's
-`.harness/project.yaml` sets `sandbox: true`. By default `harness run` behaves as before the
-sandbox: `claude -p` is a plain child process with the owner's environment plus `HARNESS_RUN=1`
-and the owner's usual login; no token is needed. Everything below describes a project with
-`sandbox: true`.
+**Opt-in per project (D-015), switched in the owner's registry (D-016).** The wall is used
+only when the project's entry in `~/.harness/projects.yaml` has `sandbox: true`, set by the
+owner with `harness sandbox <project> on|off` (by registry name or path; with no state it shows
+the switch). The command refuses to run when `HARNESS_RUN` is set (any session `harness run`
+starts) and then writes nothing; the registry is never bound in a wall either. One root has
+one entry: registering a root already registered under another name is refused, and with
+several entries left from before (an older registry) the switch is on if any of them is on and
+`harness sandbox` refuses, naming them all, until the owner keeps one. A registry that cannot
+be parsed is a one-line error: `harness run` stops before any session, and graph reads take
+the walled path (no symlink followed), which reads a regular graph file of any project. The switch is
+never read from a project file, which a session can edit or commit: a `sandbox` key left in
+`.harness/project.yaml` is ignored with a one-line warning. By default (no entry, no flag, or
+`off`) `harness run` behaves as before the sandbox: `claude -p` is a plain child process with
+the owner's environment plus `HARNESS_RUN=1` and the owner's usual login; no token is needed.
+Everything below describes a project with the switch on.
 
 **Why a whole-session wall, and not Claude Code's native sandbox.** The native sandbox covers
 Bash commands only; the file tools, hooks and local (stdio) MCP servers stay outside it
@@ -660,7 +671,7 @@ removes them all, and a sweep skips every record whose lock is held. A second wa
 while a first one is live ro-binds the first one's placeholders as existing paths. The runner
 removes them in a `finally`: on `harness stop` a `SIGTERM` handler exits through it, and a
 second `SIGTERM` during the cleanup is held until it ends, then delivered. These handlers exist
-only for walled sessions; with `sandbox: false` the session is started exactly as before
+only for walled sessions; with the switch off the session is started exactly as before
 (D-015). How Claude Code parses an empty `.mcp.json` is part of the live check (13.6).
 
 ### 13.4 CPU (D-007)
@@ -731,10 +742,13 @@ outcome of `CLAUDE_CODE_SUBPROCESS_ENV_SCRUB=1` inside the wall (research 5, que
   text into later sessions; they are reviewed at task close (research 3, "persist / inject").
 - The per-session configuration directory is writable by the session (research 2.2).
 - `.harness/project.yaml` is ro inside the wall, but a session can still commit a change to
-  it (`sandbox: false`, a `path_prepend` env) on a branch: a later host checkout of that branch
-  (the owner's merge, or `ensure_branch` switching to an existing work branch) brings it back.
-  The change shows in the diff reviewed at task close; nothing enforces it otherwise (D-015).
-  Reading `sandbox` from the owner's registry as well would close it: an owner decision.
+  it (a `path_prepend` env) on a branch: a later host checkout of that branch (the owner's
+  merge, or `ensure_branch` switching to an existing work branch) brings it back. The change
+  shows in the diff reviewed at task close; nothing enforces it otherwise. The sandbox switch
+  itself is out of reach: it is read from the owner's registry only (D-016).
+- The `HARNESS_RUN` check of `harness sandbox` is a convenience, not a boundary: the real
+  boundary is that a walled session cannot reach `~/.harness` at all, while a session of an
+  unwalled project has the owner's rights and could edit the registry directly (D-015).
 - a session can commit a nested repository (a gitlink) carrying its own config: the
   supervisor's git ignores submodules (13.3), but **the owner's own** `git status` or
   `git diff` in that checkout runs the nested repository's `core.fsmonitor` (checked by probe).
@@ -766,7 +780,7 @@ outcome of `CLAUDE_CODE_SUBPROCESS_ENV_SCRUB=1` inside the wall (research 5, que
 **Decided since (2026-11-04):** the environment (`--clearenv` plus a whitelist, D-012); the
 token location (D-011); conda with several `pkgs_dirs` (verified, EXP-001); the pip cache
 (per project, D-014); earlier sessions' directories masked (D-013); the wall opt-in per project
-(D-015).
+(D-015), its switch in the owner's registry (D-016).
 
 ### 13.8 Grants, written by the owner
 
@@ -803,7 +817,7 @@ for a manual check.
 Harness/
 ├── harness/                  Python package
 │   ├── cli.py                typer entry point: harness …
-│   ├── registry.py           ~/.harness/projects.yaml, windows
+│   ├── registry.py           ~/.harness/projects.yaml, windows, sandbox switch
 │   ├── tasks/                graph schema, check, ready, context, verify
 │   ├── memory/               note schema, lint, digest, vault links
 │   ├── leases.py

@@ -58,7 +58,12 @@ def init(
     report = scaffold.init(path, name, profile, path_prepend, visibility)
     _print_report(report, verbose)
     root = path.resolve()
-    if register and registry.register(name or root.name, root):
+    try:
+        added = register and registry.register(name or root.name, root)
+    except registry.RegistryError as e:
+        typer.echo(f"harness init: {e}", err=True)
+        raise typer.Exit(1) from None
+    if added:
         typer.echo(f"registered {name or root.name} in {registry.path()} (no window yet)")
 
 
@@ -75,10 +80,40 @@ def upgrade(apply: Annotated[bool, typer.Option(help="write the changes")] = Fal
         typer.echo("dry run: rerun with --apply")
 
 
+@app.command("sandbox")
+def sandbox_switch(
+    project: Annotated[str, typer.Argument(help="registered project: its name or its path")],
+    state: Annotated[str | None, typer.Argument(help="on or off (none: show the switch)")] = None,
+) -> None:
+    """Owner only: turn the bwrap wall of `harness run` on or off for a project (D-015, D-016).
+    The switch lives in the owner's registry, never in the project's files."""
+    if os.environ.get("HARNESS_RUN"):
+        typer.echo("harness sandbox: refused inside `harness run` (HARNESS_RUN is set); "
+                   "only the owner switches the wall, from their own shell", err=True)
+        raise typer.Exit(1)
+    if state not in (None, "on", "off"):
+        typer.echo(f"harness sandbox: state must be on or off, got {state!r}", err=True)
+        raise typer.Exit(2)
+    try:
+        name, item, _root = registry.single(project)
+    except KeyError:
+        typer.echo(f"harness sandbox: {project} is not in {registry.path()} "
+                   "(`harness init --register` adds it)", err=True)
+        raise typer.Exit(1) from None
+    except registry.RegistryError as e:     # entries could disagree: the owner keeps one
+        typer.echo(f"harness sandbox: {e}", err=True)
+        raise typer.Exit(1) from None
+    if state is None:
+        typer.echo(f"{name}: sandbox {'on' if item.get('sandbox') is True else 'off'}")
+        return
+    registry.set_sandbox(name, state == "on")
+    typer.echo(f"{name}: sandbox {state} (in {registry.path()})")
+
+
 # --- task -------------------------------------------------------------------------------------
 
 def _graph() -> tuple[proj.Project, Graph]:
-    """The graph for the owner's commands; in a walled project (`sandbox: true`) read without
+    """The graph for the owner's commands; in a walled project (`Project.sandbox`) read without
     following a symlink a session may have planted (runner.load_graph)."""
     p = proj.load()
     return p, runner.load_graph(p, details=True)
