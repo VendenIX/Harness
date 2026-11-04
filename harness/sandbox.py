@@ -31,7 +31,9 @@ mount point inside the wall: the project bind, `.git` and the sidecar `.harness/
 symlink in the project: every directory it creates or writes for the wall is reached component
 by component with `O_NOFOLLOW` from the project root, every file is opened with `O_NOFOLLOW`
 (new ones with `O_EXCL`), and anything else fails closed (`WallError`, one line) before any
-write.
+write. The project files it reads (the task graph, `read_project_file`) are reached the same
+way, regular files only, and their errors quote nothing of them. A protected path that is a
+symlink, wherever it points, fails closed too.
 """
 
 from __future__ import annotations
@@ -44,7 +46,7 @@ import os
 import shutil
 import stat
 import subprocess
-from collections.abc import Iterator, Mapping, MutableMapping
+from collections.abc import Callable, Iterator, Mapping, MutableMapping
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -151,13 +153,14 @@ def _lstat(path: Path) -> os.stat_result | None:
 
 
 def _existing(path: Path, root: Path) -> bool:
-    """Whether a protected path exists; a symlink must resolve under the project root (a bind
-    follows it: one pointing outside would show its target inside the wall)."""
+    """Whether a protected path exists. A symlink there fails closed, wherever it points: a
+    bind follows it (one pointing outside would show its target inside the wall) and the
+    symlink itself stays removable, so the session could replace the protected path."""
     st = _lstat(path)
     if st is None:
         return False
-    if stat.S_ISLNK(st.st_mode) and not path.resolve().is_relative_to(root):
-        raise _refuse(path, "is a symlink out of the project")
+    if stat.S_ISLNK(st.st_mode):
+        raise _refuse(path, "is a symlink")
     return True
 
 
@@ -405,10 +408,12 @@ def lock_path(root: Path) -> Path:
     return sessions_dir(root) / LOCK_NAME
 
 
-def _open_dir(root: Path, rel: str | Path, create: bool = False) -> int:
+def _open_dir(root: Path, rel: str | Path, create: bool = False,
+              fail: Callable[[Path, str], WallError] = _refuse) -> int:
     """An fd of `root/rel`, reached from the (resolved) root one component at a time without
     following any symlink; with `create`, missing directories are made on the way. A symlink
-    or a non-directory fails closed (WallError); a missing one raises FileNotFoundError."""
+    or a non-directory fails closed (WallError built by `fail`: `_refuse` before a session,
+    `_unreadable` on the supervisor's read path); a missing one raises FileNotFoundError."""
     fd = os.open(root, _DIR_FLAGS)
     here = root
     try:
@@ -422,7 +427,7 @@ def _open_dir(root: Path, rel: str | Path, create: bool = False) -> int:
             except FileNotFoundError:
                 raise
             except OSError:
-                raise _refuse(here, "is not a plain directory (a symlink?)") from None
+                raise fail(here, "is not a plain directory (a symlink?)") from None
             os.close(fd)
             fd = nxt
     except BaseException:
@@ -607,19 +612,87 @@ def prepare(root: Path) -> None:
             _write_new(fd, ".gitignore", b"*\n", root / rel)
 
 
+def _sq(text: str) -> str:
+    """Single-quote `text` as git quotes a GIT_CONFIG_PARAMETERS entry (sq_quote_buf)."""
+    return "'" + text.replace("'", "'\\''").replace("!", "'\\!'") + "'"
+
+
 def harden_host_git(env: MutableMapping[str, str]) -> None:
-    """Add HOST_GIT_CONFIG to `env` (GIT_CONFIG_COUNT/KEY/VALUE, inherited by every git the
-    supervisor runs, and by the git of a submodule); idempotent."""
+    """Make HOST_GIT_CONFIG win in `env`, inherited by every git the supervisor runs (and by
+    the git of a submodule). For git the last value of a key wins, and it reads
+    GIT_CONFIG_PARAMETERS (`git -c`) after the GIT_CONFIG_COUNT/KEY/VALUE entries: so ours
+    are appended after any owner-set GIT_CONFIG_KEY_i, and, when the owner set
+    GIT_CONFIG_PARAMETERS, at its end too (the owner's other entries are kept). Idempotent:
+    nothing is added when the last entries are ours already. Only called for a walled run
+    (`sandbox: true`); the default leaves os.environ alone."""
     try:
-        n = int(env.get("GIT_CONFIG_COUNT", "0"))
+        n = max(int(env.get("GIT_CONFIG_COUNT", "0")), 0)
     except ValueError:
         n = 0
-    have = {env.get(f"GIT_CONFIG_KEY_{i}") for i in range(n)}
-    for key, value in HOST_GIT_CONFIG:
-        if key not in have:
+    k = len(HOST_GIT_CONFIG)
+    tail = [(env.get(f"GIT_CONFIG_KEY_{i}"), env.get(f"GIT_CONFIG_VALUE_{i}"))
+            for i in range(n - k, n)] if n >= k else []
+    if tail != list(HOST_GIT_CONFIG):
+        for key, value in HOST_GIT_CONFIG:
             env[f"GIT_CONFIG_KEY_{n}"], env[f"GIT_CONFIG_VALUE_{n}"] = key, value
             n += 1
     env["GIT_CONFIG_COUNT"] = str(n)
+    params = env.get("GIT_CONFIG_PARAMETERS", "")
+    if params.strip():
+        ours = " ".join(_sq(f"{key}={value}") for key, value in HOST_GIT_CONFIG)
+        if not params.rstrip().endswith(ours):
+            env["GIT_CONFIG_PARAMETERS"] = f"{params.rstrip()} {ours}"
+
+
+READ_MAX = 16 * 1024 * 1024
+_READ_FLAGS = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_NOCTTY | os.O_CLOEXEC
+
+
+def read_project_file(root: Path, rel: str | Path, limit: int = READ_MAX) -> bytes:
+    """The bytes of the regular file `root/rel`, reached from the (resolved) root without
+    following any symlink (`_open_dir`, then `O_NOFOLLOW`): what a supervisor of a walled run
+    reads of a file a session could have replaced. A symlink, FIFO, device, directory, missing
+    file or a file over `limit` bytes fails closed with one line (WallError) that quotes
+    nothing of the file; `O_NONBLOCK` keeps a FIFO from hanging the open."""
+    root = root.resolve()
+    rel = Path(rel)
+    where = root / rel
+    try:
+        dfd = _open_dir(root, rel.parent, fail=_unreadable)
+    except FileNotFoundError:
+        raise _unreadable(where, "is missing") from None
+    try:
+        try:
+            f = os.open(rel.name, _READ_FLAGS, dir_fd=dfd)
+        except FileNotFoundError:
+            raise _unreadable(where, "is missing") from None
+        except OSError:
+            raise _unreadable(where, "is not a regular file (a symlink?)") from None
+    finally:
+        os.close(dfd)
+    try:
+        st = os.fstat(f)
+        if not stat.S_ISREG(st.st_mode):
+            raise _unreadable(where, "is not a regular file")
+        if st.st_size > limit:
+            raise _unreadable(where, f"is larger than {limit} bytes")
+        chunks: list[bytes] = []
+        size = 0
+        while chunk := os.read(f, 1 << 16):
+            size += len(chunk)
+            if size > limit:        # grew while read
+                raise _unreadable(where, f"is larger than {limit} bytes")
+            chunks.append(chunk)
+        return b"".join(chunks)
+    except OSError:
+        raise _unreadable(where, "could not be read") from None
+    finally:
+        os.close(f)
+
+
+def _unreadable(path: Path, why: str) -> WallError:
+    return WallError(f"sandbox: {path} {why}; the supervisor of a walled run reads only "
+                     "regular files of its project (fail closed): check what replaced it")
 
 
 def _place(root: Path, found: list[Mask], made: list[tuple[Path, list[int], int]]) -> list[Mask]:

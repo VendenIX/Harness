@@ -26,7 +26,10 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from harness import sandbox, usage, visibility
+import yaml
+from pydantic import ValidationError
+
+from harness import errors, sandbox, usage, visibility
 from harness.project import Project
 from harness.tasks import graph as g
 from harness.tasks.model import Graph
@@ -97,12 +100,59 @@ def why_stop(graph: Graph, objective: str) -> str | None:
     return f"nothing can move: waiting on the owner or blocked ({', '.join(waiting) or '-'})"
 
 
+def graph_text(project: Project) -> str:
+    """The graph file's text. In walled mode (`sandbox: true`) a session could have replaced
+    it by a symlink, FIFO or device: it is read without following any symlink, regular file
+    only, failing closed in one line (sandbox.read_project_file)."""
+    if not project.config.sandbox:
+        return project.graph.read_text(encoding="utf-8")
+    rel = project.graph.relative_to(project.root)
+    data = sandbox.read_project_file(project.root, rel)
+    try:
+        return data.decode("utf-8")
+    except UnicodeDecodeError:
+        raise sandbox.WallError(f"sandbox: {rel} is not UTF-8 text; the supervisor of a walled "
+                                "run stops (fail closed)") from None
+
+
+def load_graph(project: Project, details: bool = False) -> Graph:
+    """The graph, as every host-side reader of a project reads it (supervisor, `harness dash`,
+    `harness task ...`). Default (sandbox off): `g.load_graph`, unchanged. In walled mode the
+    file is read as in `graph_text` (no symlink followed, regular file only), so its text is
+    the project's own file, never a target a session pointed it to. An invalid file is then
+    one line that quotes nothing of it, unless `details` (the owner's diagnostic commands,
+    `harness task check`): the detailed FileFormatError, quoting only that project file."""
+    if not project.config.sandbox:
+        return g.load_graph(project)
+    text = graph_text(project)
+    rel = project.graph.relative_to(project.root)
+    try:
+        data = yaml.safe_load(text) or {}
+    except yaml.YAMLError as e:
+        if details:
+            raise errors.from_yaml(rel.as_posix(), e) from None
+        data = None
+    except (ValueError, TypeError, RecursionError):
+        data = None
+    if data is not None:
+        try:
+            return Graph.model_validate(data)
+        except ValidationError as e:
+            if details:
+                raise errors.from_validation(rel.as_posix(), e, data) from None
+        except (ValueError, TypeError, RecursionError):
+            pass
+    raise sandbox.WallError(
+        f"sandbox: {rel} is not a valid task graph (details are not shown here in walled "
+        "mode: they could quote the file); run `harness task check`") from None
+
+
 def progress_mark(project: Project) -> str:
-    graph_text = project.graph.read_text(encoding="utf-8")
+    text = graph_text(project)
     head = _git(project.root, "rev-parse", "HEAD")
     status = _git(project.root, "status", "--porcelain")
     side = visibility.sidecar_mark(project.root)      # hidden memory and reviews
-    return hashlib.sha256(f"{graph_text}\n{head}\n{status}\n{side}".encode()).hexdigest()[:12]
+    return hashlib.sha256(f"{text}\n{head}\n{status}\n{side}".encode()).hexdigest()[:12]
 
 
 def ensure_branch(project: Project) -> str:
@@ -302,6 +352,16 @@ def run(project: Project, cfg: RunConfig) -> int:
                      else f"no new session above 5h {budget.five_hour_max:.0%} / 7d "
                           f"{budget.seven_day_max:.0%}, ")
                   + f"${budget.session_usd_max:g}/session, ${budget.run_usd_max:g}/run")
+    try:
+        return _sessions(project, cfg)
+    except sandbox.WallError as e:      # one line built without file content (fail closed)
+        _log(project, f"stop: {e}")
+        raise
+
+
+def _sessions(project: Project, cfg: RunConfig) -> int:
+    """The session loop of `run`: one session at a time until a stop condition."""
+    budget = project.config.budget
     idle, spent = 0, 0.0
     quota = usage.load_quota()
     for session in range(1, cfg.max_sessions + 1):
@@ -319,7 +379,7 @@ def run(project: Project, cfg: RunConfig) -> int:
         if spent >= budget.run_usd_max:
             _log(project, f"stop: run budget spent (${spent:.2f} of ${budget.run_usd_max:g})")
             return 2
-        graph = g.load_graph(project)
+        graph = load_graph(project)
         if (reason := why_stop(graph, cfg.objective)) is not None:
             _log(project, f"stop: {reason}")
             return 0
@@ -457,7 +517,7 @@ def tmux(project: Project, argv: list[str], plain: bool = False) -> str:
 
 def statusline(project: Project) -> str:
     """One line: objective progress, running tasks, quota, last commit."""
-    graph = g.load_graph(project)
+    graph = load_graph(project)
     parts: list[str] = []
     for o in graph.objectives:
         if o.status != "active":

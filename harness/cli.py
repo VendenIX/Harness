@@ -78,8 +78,10 @@ def upgrade(apply: Annotated[bool, typer.Option(help="write the changes")] = Fal
 # --- task -------------------------------------------------------------------------------------
 
 def _graph() -> tuple[proj.Project, Graph]:
+    """The graph for the owner's commands; in a walled project (`sandbox: true`) read without
+    following a symlink a session may have planted (runner.load_graph)."""
     p = proj.load()
-    return p, g.load_graph(p)
+    return p, runner.load_graph(p, details=True)
 
 
 @task_app.command("check")
@@ -299,7 +301,7 @@ def objective_list() -> None:
     from harness import planner
 
     p = proj.load()
-    graph = g.load_graph(p)
+    graph = runner.load_graph(p, details=True)
     for o in graph.objectives:
         tasks = [t for t in graph.tasks if t.objective == o.id]
         done = sum(t.status == "done" for t in tasks)
@@ -352,7 +354,7 @@ def run_cmd(
     if permission_mode not in runner.PERMISSION_MODES:
         raise typer.BadParameter(f"one of {', '.join(runner.PERMISSION_MODES)}")
     p = proj.load()
-    chosen = runner.pick_objective(g.load_graph(p), objective)
+    chosen = runner.pick_objective(runner.load_graph(p), objective)
     runner.parse_until(until)                       # fail early on a bad time
     argv = ["run", "--objective", chosen, "--max-sessions", str(max_sessions),
             "--permission-mode", permission_mode, "--session-timeout", str(session_timeout)]

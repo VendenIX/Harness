@@ -6,8 +6,8 @@ from __future__ import annotations
 import datetime as dt
 import shutil
 
+from harness import runner
 from harness.project import Project
-from harness.tasks import graph as g
 from harness.tasks.model import Task
 
 ICONS = {"done": "✓", "in_progress": "▶", "review": "◐", "todo": "·", "failed": "✗",
@@ -33,7 +33,7 @@ def waiting_on_owner(tasks: list[Task]) -> list[Task]:
 
 def board(project: Project, width: int | None = None) -> str:
     width = width or shutil.get_terminal_size((48, 20)).columns
-    graph = g.load_graph(project)
+    graph = runner.load_graph(project)      # walled mode: no symlink, FIFO or device read
     now = dt.datetime.now()
     lines: list[str] = []
     for o in graph.objectives:

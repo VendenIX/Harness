@@ -507,6 +507,80 @@ def test_symlinked_git_or_mask_out_of_the_project_fails_closed(tmp_path: Path,
     assert len(str(e.value).splitlines()) == 1 and planted in str(e.value)
 
 
+@pytest.mark.parametrize("planted,target", [(".claude", "docs"), (".mcp.json", "docs/m.json"),
+                                            (".git/config", ".git/c2"), (".bashrc", "docs/b")])
+def test_symlinked_protected_path_inside_the_project_fails_closed(tmp_path: Path, planted: str,
+                                                                  target: str) -> None:
+    """A protected path that is a symlink, even one resolving inside the root, is refused: the
+    bind would follow it and the symlink itself would stay removable (review r3, item 2)."""
+    root = tmp_path / "p"
+    (root / ".harness").mkdir(parents=True)
+    (root / ".git" / "objects").mkdir(parents=True)
+    (root / "docs").mkdir()
+    (root / target).parent.mkdir(parents=True, exist_ok=True)
+    if target != "docs":
+        (root / target).write_text("")
+    (root / planted).symlink_to(root / target)
+    with pytest.raises(sandbox.WallError) as e:
+        sandbox.project_layout(root)
+    assert len(str(e.value).splitlines()) == 1 and planted in str(e.value)
+    assert "symlink" in str(e.value)
+
+
+SECRET = "-----BEGIN OPENSSH PRIVATE KEY----- b3BlbnNzaC1rZXktdjEAAAAA"
+
+
+@pytest.mark.parametrize("kind", ["outside", "inside", "fifo", "dev-zero", "dir", "big",
+                                  "parent-link"])
+def test_read_project_file_reads_only_regular_files_and_quotes_nothing(
+        tmp_path: Path, kind: str) -> None:
+    """The supervisor's read of a project file in walled mode: never through a symlink (even
+    one in a parent directory), never a FIFO (no hang), device or directory; one line, no
+    byte of the target (review r3, item 1)."""
+    root, outside = tmp_path / "p", tmp_path / "id_ed25519"
+    (root / "docs" / "tasks").mkdir(parents=True)
+    outside.write_text(SECRET)
+    (root / "docs" / "ok.yaml").write_text(SECRET)
+    path = root / "docs" / "tasks" / "graph.yaml"
+    rel = "docs/tasks/graph.yaml"
+    limit = sandbox.READ_MAX
+    if kind == "outside":
+        path.symlink_to(outside)
+    elif kind == "inside":
+        path.symlink_to(root / "docs" / "ok.yaml")
+    elif kind == "fifo":
+        os.mkfifo(path)
+    elif kind == "dev-zero":
+        path.symlink_to("/dev/zero")
+    elif kind == "dir":
+        path.mkdir()
+    elif kind == "big":
+        path.write_text(SECRET)
+        limit = 10
+    else:
+        shutil.rmtree(root / "docs" / "tasks")
+        (outside.parent / "tasks").mkdir()
+        (outside.parent / "tasks" / "graph.yaml").write_text(SECRET)
+        (root / "docs" / "tasks").symlink_to(outside.parent / "tasks")
+    start = time.monotonic()
+    with pytest.raises(sandbox.WallError) as e:
+        sandbox.read_project_file(root, rel, limit)
+    assert time.monotonic() - start < 5                     # a FIFO does not hang the open
+    msg = str(e.value)
+    assert len(msg.splitlines()) == 1 and "BEGIN" not in msg and "b3Blbn" not in msg
+    assert "fail closed" in msg
+    # the read path speaks of the supervisor's read, not of a session about to start
+    assert "supervisor" in msg and "no walled session starts" not in msg
+
+
+def test_read_project_file_reads_a_regular_file(tmp_path: Path) -> None:
+    (tmp_path / "docs").mkdir()
+    (tmp_path / "docs" / "g.yaml").write_bytes(b"version: 1\n")
+    assert sandbox.read_project_file(tmp_path, "docs/g.yaml") == b"version: 1\n"
+    with pytest.raises(sandbox.WallError, match="is missing"):
+        sandbox.read_project_file(tmp_path, "docs/none.yaml")
+
+
 def _snapshot(d: Path) -> dict[str, str]:
     return {p.relative_to(d).as_posix(): (p.read_text() if p.is_file() else "/")
             for p in sorted(d.rglob("*"))}
@@ -585,6 +659,57 @@ def test_harden_host_git_appends_and_is_idempotent() -> None:
     assert env["GIT_CONFIG_COUNT"] == str(1 + n) and env["GIT_CONFIG_KEY_0"] == "user.name"
     assert [(env[f"GIT_CONFIG_KEY_{i}"], env[f"GIT_CONFIG_VALUE_{i}"])
             for i in range(1, 1 + n)] == list(sandbox.HOST_GIT_CONFIG)
+
+
+def test_harden_host_git_overrides_an_owner_set_key(tmp_path: Path) -> None:
+    """An owner-set GIT_CONFIG_KEY_i for a hardened key is overridden: ours come after it and
+    git keeps the last value (review r3, item 3)."""
+    env = {"GIT_CONFIG_COUNT": "2", "GIT_CONFIG_KEY_0": "core.fsmonitor",
+           "GIT_CONFIG_VALUE_0": "touch /tmp/owner-hook", "GIT_CONFIG_KEY_1": "user.name",
+           "GIT_CONFIG_VALUE_1": "x"}
+    sandbox.harden_host_git(env)
+    sandbox.harden_host_git(env)
+    n = len(sandbox.HOST_GIT_CONFIG)
+    assert env["GIT_CONFIG_COUNT"] == str(2 + n)
+    assert env["GIT_CONFIG_VALUE_0"] == "touch /tmp/owner-hook"       # kept, but shadowed
+    git(tmp_path, "init", "-q")
+    seen = subprocess.run(["git", "config", "--get", "core.fsmonitor"], cwd=tmp_path,
+                          env={**os.environ, **env}, capture_output=True, text=True)
+    assert seen.stdout.strip() == "false"
+
+
+
+def test_harden_host_git_beats_an_owner_set_git_config_parameters(tmp_path: Path) -> None:
+    """git reads GIT_CONFIG_PARAMETERS (`git -c`) after GIT_CONFIG_KEY_i: an owner-set
+    hardened key there is overridden too, the owner's other entries kept (review r3-1, item 3);
+    real git decides."""
+    marker = tmp_path / "fsmonitor-ran"
+    env = {"GIT_CONFIG_PARAMETERS": f"'core.fsmonitor=touch {marker}' 'user.name=Owner'"}
+    sandbox.harden_host_git(env)
+    sandbox.harden_host_git(env)                   # idempotent
+    assert env["GIT_CONFIG_PARAMETERS"].count("core.fsmonitor=false") == 1
+    git(tmp_path, "init", "-q")
+    full = {**os.environ, **env}
+
+    def get(key: str) -> str:
+        return subprocess.run(["git", "config", "--get", key], cwd=tmp_path, env=full,
+                              capture_output=True, text=True).stdout.strip()
+
+    assert get("core.fsmonitor") == "false" and get("user.name") == "Owner"
+    assert get("diff.ignoreSubmodules") == "all"
+    (tmp_path / "f").write_text("x")
+    subprocess.run(["git", "status", "--porcelain"], cwd=tmp_path, env=full, check=True,
+                   capture_output=True)
+    assert not marker.exists()
+    # GIT_CONFIG_KEY_i alone (the previous fix) loses to GIT_CONFIG_PARAMETERS
+    bare = {**os.environ, "GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": "core.fsmonitor",
+            "GIT_CONFIG_VALUE_0": "false",
+            "GIT_CONFIG_PARAMETERS": f"'core.fsmonitor=touch {marker}'"}
+    assert subprocess.run(["git", "config", "--get", "core.fsmonitor"], cwd=tmp_path, env=bare,
+                          capture_output=True, text=True).stdout.strip() == f"touch {marker}"
+    empty: dict[str, str] = {}
+    sandbox.harden_host_git(empty)
+    assert "GIT_CONFIG_PARAMETERS" not in empty    # not created when the owner set none
 
 
 RENAMES = {".git": "mv .git .git-old", ".harness": "mv .harness .harness-old",

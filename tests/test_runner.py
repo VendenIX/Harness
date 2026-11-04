@@ -5,6 +5,7 @@ import json
 import os
 import shutil
 import stat
+import threading
 from pathlib import Path
 from typing import Any
 
@@ -27,8 +28,8 @@ def _wall(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(sandbox, "scope_prefix", lambda cpus: [])
     # sandbox.harden_host_git writes these into os.environ: restored after each test (setenv
     # first: monkeypatch records nothing for a delenv of an unset variable)
-    for k in ("GIT_CONFIG_COUNT", *(f"GIT_CONFIG_{x}_{i}" for x in ("KEY", "VALUE")
-                                    for i in range(4))):
+    for k in ("GIT_CONFIG_COUNT", "GIT_CONFIG_PARAMETERS",
+              *(f"GIT_CONFIG_{x}_{i}" for x in ("KEY", "VALUE") for i in range(4))):
         monkeypatch.setenv(k, os.environ.get(k, ""))
         if not os.environ[k]:
             monkeypatch.delenv(k)
@@ -335,6 +336,181 @@ def test_session_killed_by_the_runner_leaves_no_placeholder(
     import subprocess
     assert subprocess.run(["pgrep", "-f", "sleep 4243"], capture_output=True,
                           check=False).returncode == 1
+
+
+SECRET = "-----BEGIN OPENSSH PRIVATE KEY----- b3BlbnNzaC1rZXktdjEAAAAA"
+
+
+def _no_secret(e: BaseException) -> str:
+    msg = str(e)
+    assert len(msg.splitlines()) == 1 and "BEGIN" not in msg and "b3Blbn" not in msg
+    return msg
+
+
+@pytest.mark.parametrize("kind", ["outside", "fifo", "dev-zero"])
+def test_walled_supervisor_never_reads_a_planted_graph(project: proj.Project, tmp_path: Path,
+                                                       kind: str) -> None:
+    """docs/tasks/graph.yaml replaced by a symlink to a file outside the project, a FIFO or
+    /dev/zero: every read of the walled supervisor fails closed in one line, quotes no byte of
+    the target and does not hang (review r3, item 1)."""
+    project = walled(project)
+    graph(project, [t("a")])
+    secret = tmp_path / "id_ed25519"
+    secret.write_text(SECRET + "\n")
+    project.graph.unlink()
+    if kind == "outside":
+        project.graph.symlink_to(secret)
+    elif kind == "fifo":
+        os.mkfifo(project.graph)
+    else:
+        project.graph.symlink_to("/dev/zero")
+    calls: list[Any] = [lambda: runner.load_graph(project), lambda: runner.progress_mark(project),
+                        lambda: runner.statusline(project),
+                        lambda: runner.run(project, runner.RunConfig("o1", None, 1, "auto",
+                                                                     None, 60))]
+    for call in calls:
+        box: list[BaseException] = []
+
+        def target(call: Any = call, box: list[BaseException] = box) -> None:
+            try:
+                call()
+            except BaseException as e:     # the thread reports what it saw
+                box.append(e)
+
+        th = threading.Thread(target=target, daemon=True)
+        th.start()
+        th.join(10)
+        assert not th.is_alive(), "the supervisor hung on the graph"
+        assert box and isinstance(box[0], sandbox.WallError), box
+        assert "graph.yaml" in _no_secret(box[0])
+
+
+def test_session_planting_a_graph_symlink_stops_the_run_without_leaking(
+        project: proj.Project, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The proved attack of review r3: the session links the graph to a secret; the run's
+    next read stops it with one line, no content."""
+    project = walled(project)
+    graph(project, [t("a")])
+    git(project.root, "add", "-A")
+    git(project.root, "commit", "-q", "-m", "graph")
+    secret = tmp_path / "id_ed25519"
+    secret.write_text(SECRET + "\n")
+    fake_claude(tmp_path / "bin", f"ln -sf {secret} docs/tasks/graph.yaml\n"
+                "echo '{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false}'\n")
+    monkeypatch.setenv("PATH", f"{tmp_path / 'bin'}{os.pathsep}{os.environ['PATH']}")
+    with pytest.raises(sandbox.WallError) as e:
+        runner.run(project, runner.RunConfig("o1", None, 3, "auto", None, 60))
+    assert "graph.yaml" in _no_secret(e.value)
+    assert project.graph.is_symlink()           # the session did plant it
+    log = (runner.runs_dir(project) / "log.md").read_text()
+    assert "session 1: start" in log and "BEGIN" not in log
+    assert "stop: sandbox: " in log and "graph.yaml" in log.splitlines()[-1]   # review r3-1, 4
+
+
+@pytest.mark.parametrize("text", [f"version: 1\nobjectives: [{{id: '{SECRET}', goal: 1}}]\n",
+                                  f"version: 1\ntasks: [{{id: x, oops: '{SECRET}'}}]\n",
+                                  f"version: 1\nobjectives: [\n  '{SECRET}\n: : ]\n"])
+def test_walled_graph_errors_quote_no_content(project: proj.Project, text: str) -> None:
+    """A schema or YAML error of the walled supervisor quotes nothing of the file; the default
+    path keeps its detailed error (FileFormatError)."""
+    project.graph.write_text(text)
+    with pytest.raises(ValueError) as plain:
+        runner.load_graph(project)
+    assert not isinstance(plain.value, sandbox.WallError)
+    project = walled(project)
+    for call in (runner.load_graph, runner.statusline):
+        with pytest.raises(sandbox.WallError) as e:
+            call(project)
+        assert "not a valid task graph" in _no_secret(e.value)
+
+
+def test_cli_run_with_a_planted_graph_prints_one_line(project: proj.Project, tmp_path: Path,
+                                                      monkeypatch: pytest.MonkeyPatch) -> None:
+    """`harness run` itself (cli.py) reads the graph the walled way before any session."""
+    from typer.testing import CliRunner
+
+    from harness import cli
+    project = walled(project)
+    secret = tmp_path / "id_ed25519"
+    secret.write_text(SECRET + "\n")
+    project.graph.unlink()
+    project.graph.symlink_to(secret)
+    monkeypatch.chdir(project.root)
+    res = CliRunner().invoke(cli.app, ["run", "--max-sessions", "1", "--quiet"])
+    assert res.exit_code != 0 and isinstance(res.exception, sandbox.WallError)
+    assert "graph.yaml" in _no_secret(res.exception) and "BEGIN" not in res.output
+
+
+@pytest.mark.parametrize("kind", ["outside", "fifo", "dev-zero"])
+@pytest.mark.parametrize("argv", [["task", "status"], ["task", "check"], ["objective", "list"]])
+def test_owner_commands_never_read_a_planted_graph(project: proj.Project, tmp_path: Path,
+                                                    monkeypatch: pytest.MonkeyPatch,
+                                                    kind: str, argv: list[str]) -> None:
+    """`harness task ...` and `objective list` in a walled project read the graph without
+    following a symlink: one line, no byte of the target, no hang (review r3-1, item 2)."""
+    from typer.testing import CliRunner
+
+    from harness import cli
+    project = walled(project)
+    secret = tmp_path / "id_ed25519"
+    secret.write_text(SECRET + "\n")
+    project.graph.unlink()
+    if kind == "outside":
+        project.graph.symlink_to(secret)
+    elif kind == "fifo":
+        os.mkfifo(project.graph)
+    else:
+        project.graph.symlink_to("/dev/zero")
+    monkeypatch.chdir(project.root)
+    box: list[Any] = []
+    th = threading.Thread(target=lambda: box.append(CliRunner().invoke(cli.app, argv)),
+                          daemon=True)
+    th.start()
+    th.join(10)
+    assert not th.is_alive(), "the command hung on the graph"
+    res = box[0]
+    assert res.exit_code != 0 and isinstance(res.exception, sandbox.WallError)
+    assert "graph.yaml" in _no_secret(res.exception) and "BEGIN" not in res.output
+
+
+def test_owner_commands_keep_details_on_a_regular_graph(project: proj.Project,
+                                                        monkeypatch: pytest.MonkeyPatch) -> None:
+    """On the project's own regular file, `harness task check` keeps its detailed error in a
+    walled project (it is what the supervisor's content-free line points to); the default
+    path is unchanged."""
+    from typer.testing import CliRunner
+
+    from harness import cli, errors
+    monkeypatch.chdir(project.root)
+    project.graph.write_text("version: 1\ntasks: [{id: x, oops: 1}]\n")
+    plain = CliRunner().invoke(cli.app, ["task", "check"])
+    assert isinstance(plain.exception, errors.FileFormatError)
+    project = walled(project)
+    res = CliRunner().invoke(cli.app, ["task", "check"])
+    assert isinstance(res.exception, errors.FileFormatError)
+    assert str(res.exception).startswith("docs/tasks/graph.yaml") and "oops" in str(res.exception)
+    project.graph.write_text("version: 1\nobjectives: [\n  'x\n: : ]\n")
+    res = CliRunner().invoke(cli.app, ["objective", "list"])
+    assert isinstance(res.exception, errors.FileFormatError) and "YAML" in str(res.exception)
+    graph(project, [t("a")])
+    res = CliRunner().invoke(cli.app, ["objective", "list"])
+    assert res.exit_code == 0 and "o1" in res.output
+
+
+def test_default_run_leaves_the_environment_unchanged(project: proj.Project, tmp_path: Path,
+                                                      monkeypatch: pytest.MonkeyPatch) -> None:
+    """With the sandbox off, harden_host_git is never called: os.environ stays as it was
+    (review r3, item 3)."""
+    assert project.config.sandbox is False
+    graph(project, [t("a")])
+    fake_claude(tmp_path / "bin", "echo '{\"type\":\"result\",\"subtype\":\"success\"}'\n")
+    monkeypatch.setenv("PATH", f"{tmp_path / 'bin'}{os.pathsep}{os.environ['PATH']}")
+    called: list[object] = []
+    monkeypatch.setattr(sandbox, "harden_host_git", lambda env: called.append(env))
+    before = dict(os.environ)
+    runner.run(project, runner.RunConfig("o1", None, 1, "auto", None, 60))
+    runner.claude_session(project, "x", "s", "auto", None, timeout_s=5, narrate=False)
+    assert dict(os.environ) == before and not called
 
 
 def test_default_session_is_a_plain_claude_child(project: proj.Project, tmp_path: Path,
