@@ -7,4 +7,12 @@ build/
 dist/
 
 # Owner notes, kept local
-NOTES.local.md
+*.local.md
+
+# Reading material from third parties (copyrighted), kept local
+/*.pdf
+/The State of Context Engineering.html
+/The State of Context Engineering_files/
+
+# Owner drafts, kept local
+/PROPOSITION_*.yaml

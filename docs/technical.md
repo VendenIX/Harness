@@ -589,11 +589,12 @@ that a session writing only hidden memory still counts as progress.
 - **No cross-project leases.** The GPU/CPU leases shared across projects and the path grants
   (milestone M2, `docs/design.md` sections 6, 12, 13.8) are not implemented. Without
   the sandbox switch an unattended session has no CPU cap of its own (gates only, 5.3).
-- **Sandbox v1: implemented, opt-in, not yet tried with Claude Code.** The wall of 9.3 follows
-  `docs/design.md` 13 (decision notes D-001 to D-017, research `docs/research/sandbox.md`,
-  experiment EXP-001). The one live `claude -p` check (D-005) has not been spent: whether
-  Claude Code starts inside this exact wall, the setup-token there, an empty `.mcp.json`
-  placeholder, and the resume command outside the wall are unverified.
+- **Sandbox v1: implemented, opt-in, used by hand, no automated live test.** The wall of 9.3
+  follows `docs/design.md` 13 (decision notes D-001 to D-017, research `docs/research/sandbox.md`,
+  experiment EXP-001). The owner has run Claude Code sessions inside it on their own projects,
+  but the recorded live `claude -p` check (D-005, task `sandbox-live-check`) is not written:
+  no test covers Claude Code starting inside this exact wall, the setup-token there, an empty
+  `.mcp.json` placeholder, or the resume command outside the wall.
 - **Sandbox v1: accepted risks.** The network stays open (D-001): a session can send out
   what the wall shows it, and reach host-local services (loopback listeners, abstract Unix
   sockets such as X11's) (research 2.1). The session can read its own token, from its
