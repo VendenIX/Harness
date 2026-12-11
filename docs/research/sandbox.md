@@ -331,8 +331,8 @@ Two related pitfalls in the same code:
 **Never bind all of `~/.claude`.** It holds the plaintext transcripts of every project
 (`projects/<project>/<session>.jsonl` with "file contents, command output"), plus
 `history.jsonl` with the project path of each prompt, and `file-history/`
-[claude-directory]. Binding it whole would expose the private projects (project-x and
-project-y among them). `~/.claude.json` likewise holds an entry per project (trust,
+[claude-directory]. Binding it whole would expose the owner's other private projects
+(called project X and project Y here). `~/.claude.json` likewise holds an entry per project (trust,
 history, MCP servers) [claude-directory, `claude purge` example].
 
 **Binding even this project's real `~/.claude/projects/<encoded>/` is a channel**, in two
