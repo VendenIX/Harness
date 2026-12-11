@@ -5,6 +5,8 @@ scaffolds an agentic structure into any project (an orchestrator and role subage
 graph, verification gates, adversarial review, memory as an Obsidian vault), then lets that
 orchestrator work with you step by step, or alone inside a time window you choose.
 
+<p align="center"><img src="docs/img/schemaHarness.png" alt="Prompt engineering, context engineering and harness engineering as nested layers around the model" width="820"></p>
+
 I wrote it for my own projects, and Harness has largely built itself under my supervision.
 It is shared as is, in case it is useful to someone else.
 
@@ -30,6 +32,36 @@ vulnerabilities**, including in the parts meant to contain the agents. Be carefu
 - The sandbox (below) is opt-in, Linux only, and leaves the network open: a session can send
   out anything it is allowed to read.
 - Start with short time windows and read what was done before giving it longer ones.
+
+## What is a harness, and why it matters
+
+An agent is a model inside a harness. The model only predicts the next token; the harness is
+all the code around it: the loop that keeps calling it, what it is shown, its tools, its
+memory, its limits, and how its work is checked. With the model held fixed, changing the
+harness alone moves a Terminal-Bench 2.0 score from 58% to 82%.
+
+The field moved in three steps, each one wrapping the previous (figure at the top).
+
+Prompt engineering writes good instructions. Context engineering assembles what goes into the
+window at each call. Harness engineering decides everything else: where the state lives, when
+a session ends, who checks the work, and what must never be left to the model's good will.
+
+It matters most on long tasks, where agents fail in ways a better prompt does not fix
+(numbers from recent preprints, reviewed in
+[The State of the Harness](https://vendenix.github.io/portfolio/blog/2026/the-state-of-the-harness/)):
+
+| Failure on long tasks | What Harness does about it |
+|---|---|
+| **Context inertia.** As a session grows, edits shrink and reasoning thins out; the agent circles in one "idea basin". | Each task goes to a subagent with a fresh, targeted brief; long sessions are cut on a token budget and continue from a handoff file. |
+| **Premature abandonment.** The agent declares a plateau and stops trying, while still spending most of its budget. | Resets are scheduled by budget, not by "it seems stuck": plateau detectors fire too late. |
+| **The conversation as a database.** Decisions and results live only in the chat, with no index and no delete. | State lives in plain files under git: the task graph, memory notes, reviews, the handoff. A session can be dropped at any time. |
+| **Memory rot.** Unmaintained notes and skills contradict each other; a corrected fact keeps coming back; a full LLM rewrite can wipe a memory. | One short, typed, linked note per item, checked by a linter; notes are added or replaced one by one, never rewritten wholesale. |
+| **Self-assessment.** "Done" from the agent that did the work means little. | A task is done when its validation passes on the current code and, if required, a separate reviewer accepts it; a judge checks the objective. |
+| **Parallel writers.** Several agents writing fragment the decisions. | Many readers (reviewers, workers, judge), one writer: only the orchestrator changes the graph and commits, one commit per task. |
+| **What the model cannot see.** Models misjudge their own context length, budget and quota. | Budget, quota, cost caps and stopping are enforced in code, outside the model. |
+
+The rule behind it: what the model can observe from its context can be delegated to it; what
+only the system can observe stays in code.
 
 ## Two ways to use it
 
